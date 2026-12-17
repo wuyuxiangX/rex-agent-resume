@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 320" width="920" height="320">
+  <defs>
+    <style>
+      .bg { fill: #f6f5f0; }
+      .card { fill: #ffffff; stroke: #dcd9cf; stroke-width: 1.2; rx: 14; }
+      .card-hi { fill: #ffffff; stroke: #ea5a1c; stroke-width: 1.6; rx: 14; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 14px; font-weight: 700; fill: #1f2328; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 11.5px; fill: #5c6470; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; fill: #2b2e33; }
+      .pill { fill: #f1efe8; stroke: #dedbd2; stroke-width: 1; rx: 7; }
+      .pill-or { fill: #fff1eb; stroke: #f5bfa6; stroke-width: 1; rx: 7; }
+      .mono-or { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; font-weight: 600; fill: #d94e14; }
+      .hdr { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 11px; font-weight: 700; fill: #808690; letter-spacing: 0.06em; }
+      .arrow { stroke: #9aa0aa; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+      .arrow-or { stroke: #ea5a1c; stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#9aa0aa"/>
+    </marker>
+    <marker id="ah-or" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#ea5a1c"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="920" height="320" rx="18"/>
+
+  <text class="hdr" x="34" y="34">HOW REX-AGENT-RESUME RESTORES EVERY SESSION AS-IS</text>
+
+  <!-- Column 1: Running Agents -->
+  <rect class="card" x="32" y="52" width="236" height="236" rx="14"/>
+  <text class="title" x="52" y="80">1. Active Agent Panes</text>
+  <text class="sub" x="52" y="99">Any permission tier or model flag</text>
+
+  <rect class="pill-or" x="50" y="116" width="200" height="34" rx="7"/>
+  <text class="mono-or" x="62" y="137">agy --dangerously-skip...</text>
+
+  <rect class="pill" x="50" y="158" width="200" height="34" rx="7"/>
+  <text class="mono" x="62" y="179">codex --yolo / --full-auto</text>
+
+  <rect class="pill" x="50" y="200" width="200" height="34" rx="7"/>
+  <text class="mono" x="62" y="221">pi --approve / pi</text>
+
+  <rect class="pill" x="50" y="242" width="200" height="30" rx="7"/>
+  <text class="sub" x="62" y="261">+ claude · gemini · opencode …</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path class="arrow-or" d="M 274 170 L 326 170" marker-end="url(#ah-or)"/>
+  <text class="sub" x="278" y="158">Restart</text>
+
+  <!-- Column 2: Rex Resume Engine -->
+  <rect class="card-hi" x="336" y="52" width="252" height="236" rx="14"/>
+  <text class="title" x="356" y="80">2. rex-agent-resume</text>
+  <text class="sub" x="356" y="99">21 tiered trust rules + OSC 7577</text>
+
+  <rect class="pill-or" x="354" y="116" width="216" height="44" rx="7"/>
+  <text class="mono-or" x="366" y="135">Exact Permission Matching</text>
+  <text class="sub" x="366" y="151">Never escalates plain launches</text>
+
+  <rect class="pill" x="354" y="168" width="216" height="44" rx="7"/>
+  <text class="mono" x="366" y="187">OSC 7577 + detect = true</text>
+  <text class="sub" x="366" y="203">Survives 2nd / 3rd / Nth restart</text>
+
+  <rect class="pill" x="354" y="220" width="216" height="44" rx="7"/>
+  <text class="mono" x="366" y="239">Proxy &amp; Env Preservation</text>
+  <text class="sub" x="366" y="255">http/https/all_proxy + extra_env</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path class="arrow-or" d="M 594 170 L 646 170" marker-end="url(#ah-or)"/>
+  <text class="sub" x="598" y="158">Resume</text>
+
+  <!-- Column 3: Restored Exactly As-Is -->
+  <rect class="card" x="656" y="52" width="232" height="236" rx="14"/>
+  <text class="title" x="676" y="80">3. Restored As-Is</text>
+  <text class="sub" x="676" y="99">Same tab · same UUID · same env</text>
+
+  <rect class="pill-or" x="674" y="116" width="196" height="34" rx="7"/>
+  <text class="mono-or" x="686" y="137">agy --resume &lt;uuid&gt;</text>
+
+  <rect class="pill" x="674" y="158" width="196" height="34" rx="7"/>
+  <text class="mono" x="686" y="179">codex resume --last …</text>
+
+  <rect class="pill" x="674" y="200" width="196" height="34" rx="7"/>
+  <text class="mono" x="686" y="221">pi --continue …</text>
+
+  <rect class="pill" x="674" y="242" width="196" height="30" rx="7"/>
+  <text class="sub" x="686" y="261">✓ zero lost context or proxy</text>
+</svg>
