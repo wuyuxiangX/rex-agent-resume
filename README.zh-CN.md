@@ -1,0 +1,69 @@
+# rex-agent-resume
+
+**让 [Rex](https://www.superlogical.com/rex) 重启后把所有 AI Coding Agent 会话「原样恢复」—— 零配置开箱即用。**
+
+[English](README.md) · [Agent CLI 指南](AGENTS.md)
+
+---
+
+## 核心价值
+
+Rex 自带 Program Resume 协议（`resume.trust` + `OSC 7577`），但重度并行跑多款 Coding Agent 时，重启常常会遇到 4 个痛点。`rex-agent-resume` 一次性把它们全填平：
+
+- **补齐 9 款主流 Agent**：原生补全 **Codex**（`codex`）、**Pi**（`pi`）、**Antigravity CLI**（`agy`）的完整恢复规则，同时为 Rex 内置的 6 款（`claude`、`gemini`、`opencode`、`copilot`、`crush`、`vibe`）统一加固代理与环境变量透传。
+- **权限原样恢复、绝不误提权**：普通启动的 Agent 重启后仍是普通模式；带 `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `--full-auto` / `--dangerously-skip-permissions` / `--approve` 启动的，重启后原样带着权限、模型和配置参数回来。
+- **连续重启 N 次不掉线**：同时覆盖「首次启动态」与「已恢复态（`codex resume --last` / `pi --continue` / `agy --resume <uuid>`）」+ `detect = true`，即便重启后没发新消息、再重启多次也不丢对话。
+- **代理与环境变量不丢失**：自动保留 `http_proxy` / `https_proxy` / `all_proxy` / `no_proxy` 及各 Agent 配置目录变量；本地代理只写在 `.zshrc` 时，也只需补一行 `proxy = "http://127.0.0.1:7890"` 即可让后台探测恢复不断网。
+- **`agy` 自动接入 OSC 7577 精确 UUID 上报**：安装时自动往 `~/.gemini/config/hooks.json` 无损合并 HMAC 签名 PTY Hook（不覆盖原有 hooks），精准续上每个 Tab 原本的对话。
+
+## 一行安装
+
+环境要求：`python3`、[Rex](https://www.superlogical.com/rex/docs/installation)。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wuyuxiangX/rex-agent-resume/main/install.sh | sh
+```
+
+*（也可克隆仓库后运行 `./install.sh`；卸载运行 `~/.local/share/rex-agent-resume/uninstall.sh`。）*
+
+## 使用方式
+
+### 默认零配置（恢复原样）
+
+```lua
+require("rex-agent-resume").setup{}
+```
+
+### 如果你的本地代理只写在 `.zshrc` 里（常见于 Clash / Surge）
+
+macOS 后台启动的 Rex Server 拿不到 shell 里的代理变量，只需多写这一行：
+
+```lua
+require("rex-agent-resume").setup{
+  proxy = "http://127.0.0.1:7890", -- 自动应用到 http / https / socks5 代理
+}
+```
+
+完整可选项（全部可选）：
+
+```lua
+require("rex-agent-resume").setup{
+  agents = { "agy", "codex", "pi", "claude", "gemini", "opencode", "copilot", "crush", "vibe" },
+  preserve_permissions = true, -- 设为 false 可在重启恢复时去掉 --yolo / --full-auto / --approve
+  keep_proxy_env = true,       -- 保留代理环境变量
+  proxy = "auto",              -- "auto" | "http://host:port" | { http=..., https=..., all=..., no_proxy=... } | false
+  codex_inherit_env = true,    -- codex yolo 恢复时自动带 -c shell_environment_policy.inherit=all
+  extra_env = {},              -- 额外需要保留的环境变量名，如 { "ANTHROPIC_BASE_URL" }
+}
+```
+
+## 自检命令
+
+```sh
+rex-resume doctor             # 检查生效规则数、已安装 Agent、agy Hook 与代理状态
+rex config check              # 查看 Rex 解析到的全部恢复规则明细
+```
+
+## 协议
+
+MIT © [wuyuxiangX](https://github.com/wuyuxiangX)
