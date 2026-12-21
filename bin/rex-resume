@@ -16,7 +16,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 DEFAULT_REPO = "wuyuxiangX/rex-agent-resume"
 HOOK_KEY = "rex-program-resume"
 SHELL_BLOCK_START = "# >>> rex-resume-proxy-wait >>>"
@@ -446,6 +446,20 @@ def fetch_remote_version(repo: str) -> str:
     curl = shutil.which("curl") or "/usr/bin/curl"
     if not os.path.isfile(curl):
         return ""
+    try:
+        r = subprocess.run(
+            [curl, "-fsSI", "--connect-timeout", "5", "--max-time", "10", "-o", os.devnull, "-w", "%{redirect_url}", f"https://github.com/{repo}/releases/latest"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        redir = (r.stdout or "").strip()
+        if "/releases/tag/" in redir:
+            tag = redir.split("/releases/tag/", 1)[1].split("?", 1)[0].lstrip("v").strip()
+            if tag:
+                return tag
+    except Exception:
+        pass
     url = f"https://raw.githubusercontent.com/{repo}/main/rex-plugin.toml"
     try:
         p = subprocess.run(
@@ -494,15 +508,24 @@ def cmd_update(args: argparse.Namespace) -> None:
     else:
         print(f"Updating rex-agent-resume from {repo}...")
 
-    install_url = f"https://raw.githubusercontent.com/{repo}/main/install.sh"
+    candidate_urls = (
+        [f"https://raw.githubusercontent.com/{repo}/v{latest}/install.sh"] if latest else []
+    ) + [f"https://raw.githubusercontent.com/{repo}/main/install.sh"]
     fd, tmp_script = tempfile.mkstemp(prefix="rex-agent-resume-update-", suffix=".sh")
     os.close(fd)
     try:
-        dl = subprocess.run(
-            [curl, "-fsSL", "--connect-timeout", "5", "--max-time", "30", install_url, "-o", tmp_script],
-            timeout=35,
-        )
-        if dl.returncode != 0 or not os.path.getsize(tmp_script):
+        downloaded = False
+        for install_url in candidate_urls:
+            dl = subprocess.run(
+                [curl, "-fsSL", "--connect-timeout", "5", "--max-time", "30", install_url, "-o", tmp_script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=35,
+            )
+            if dl.returncode == 0 and os.path.getsize(tmp_script):
+                downloaded = True
+                break
+        if not downloaded:
             die(f"failed to download install.sh from https://github.com/{repo}. Check your network connection.")
         env = os.environ.copy()
         env["REX_AGENT_RESUME_REPO"] = repo
