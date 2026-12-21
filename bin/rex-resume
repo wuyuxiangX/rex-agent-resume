@@ -16,7 +16,8 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
+DEFAULT_REPO = "wuyuxiangX/rex-agent-resume"
 HOOK_KEY = "rex-program-resume"
 SHELL_BLOCK_START = "# >>> rex-resume-proxy-wait >>>"
 SHELL_BLOCK_END = "# <<< rex-resume-proxy-wait <<<"
@@ -436,6 +437,85 @@ def cmd_print_proxy(_args: argparse.Namespace) -> None:
         print(val)
 
 
+def parse_version_tuple(v: str) -> Tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", v.lstrip("v"))]
+    return tuple(nums) if nums else (0,)
+
+
+def fetch_remote_version(repo: str) -> str:
+    curl = shutil.which("curl") or "/usr/bin/curl"
+    if not os.path.isfile(curl):
+        return ""
+    url = f"https://raw.githubusercontent.com/{repo}/main/rex-plugin.toml"
+    try:
+        p = subprocess.run(
+            [curl, "-fsSL", "--connect-timeout", "5", "--max-time", "15", url],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if p.returncode != 0:
+            return ""
+        m = re.search(r'^\s*version\s*=\s*["\']([^"\']+)["\']', p.stdout, re.M)
+        return m.group(1).lstrip("v").strip() if m else ""
+    except Exception:
+        return ""
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    repo = os.environ.get("REX_AGENT_RESUME_REPO", DEFAULT_REPO)
+    latest = fetch_remote_version(repo)
+
+    if args.check:
+        if not latest:
+            die(f"could not check latest version from GitHub ({repo}). Check your network connection.")
+        if parse_version_tuple(VERSION) < parse_version_tuple(latest):
+            print(f"Update available: rex-resume {VERSION} -> {latest}")
+            print('Run "rex-resume update" to upgrade.')
+        elif parse_version_tuple(VERSION) == parse_version_tuple(latest):
+            print(f"rex-resume is up to date ({VERSION}).")
+        else:
+            print(f"rex-resume {VERSION} is ahead of remote ({latest}).")
+        return
+
+    if not args.force and latest and not (parse_version_tuple(VERSION) < parse_version_tuple(latest)):
+        if parse_version_tuple(VERSION) == parse_version_tuple(latest):
+            print(f"rex-resume is already up to date ({VERSION}). Pass --force to reinstall.")
+        else:
+            print(f"rex-resume {VERSION} is newer than remote ({latest}). Pass --force to reinstall.")
+        return
+
+    curl = shutil.which("curl") or "/usr/bin/curl"
+    if not os.path.isfile(curl):
+        die("curl is required for self-update.")
+
+    if latest:
+        print(f"Updating rex-agent-resume ({VERSION} -> {latest})...")
+    else:
+        print(f"Updating rex-agent-resume from {repo}...")
+
+    install_url = f"https://raw.githubusercontent.com/{repo}/main/install.sh"
+    fd, tmp_script = tempfile.mkstemp(prefix="rex-agent-resume-update-", suffix=".sh")
+    os.close(fd)
+    try:
+        dl = subprocess.run(
+            [curl, "-fsSL", "--connect-timeout", "5", "--max-time", "30", install_url, "-o", tmp_script],
+            timeout=35,
+        )
+        if dl.returncode != 0 or not os.path.getsize(tmp_script):
+            die(f"failed to download install.sh from https://github.com/{repo}. Check your network connection.")
+        env = os.environ.copy()
+        env["REX_AGENT_RESUME_REPO"] = repo
+        rc = subprocess.run(["/bin/sh", tmp_script], env=env).returncode
+        if rc != 0:
+            sys.exit(rc)
+    finally:
+        try:
+            os.unlink(tmp_script)
+        except OSError:
+            pass
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     checks: List[Dict[str, Any]] = []
     failed = 0
@@ -557,6 +637,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Verify Rex resume rules, installed agents, and OSC 7577 hooks")
     p_doc.add_argument("--json", action="store_true", help="Output JSON")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_up = sub.add_parser("update", aliases=["upgrade"], help="Update rex-agent-resume to the latest version from GitHub")
+    p_up.add_argument("--check", action="store_true", help="Check whether a newer version is available without installing")
+    p_up.add_argument("-f", "--force", action="store_true", help="Reinstall even if already on the latest version")
+    p_up.set_defaults(func=cmd_update)
 
     p_ih = sub.add_parser("install-hook", help="Install OSC 7577 resume hook for an agent (currently: agy)")
     p_ih.add_argument("agent", choices=["agy"], help="Target agent")

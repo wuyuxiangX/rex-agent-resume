@@ -33,7 +33,7 @@ Requires `python3` and [Rex](https://www.superlogical.com/rex/docs/installation)
 curl -fsSL https://raw.githubusercontent.com/wuyuxiangX/rex-agent-resume/main/install.sh | sh
 ```
 
-*(Re-run to update; uninstall anytime with `~/.local/share/rex-agent-resume/uninstall.sh`.)*
+*(Update anytime with `rex-resume update` (or `rex-resume update --check`); uninstall anytime with `~/.local/share/rex-agent-resume/uninstall.sh`.)*
 
 ## Usage
 
@@ -70,6 +70,7 @@ require("rex-agent-resume").setup{
 
 ```sh
 rex-resume doctor             # verify active trust rules, detected agents, agy hook, and proxy status
+rex-resume update             # update to the latest version (--check to inspect)
 rex config check              # inspect every rule loaded by Rex
 ```
 

@@ -8,8 +8,11 @@ permission tier, flags, and proxy environment — whenever [Rex](https://www.sup
 
 ```sh
 rex-resume doctor [--json]               # verify active Rex resume rules, installed agents, and agy hook
+rex-resume update [--check] [--force]    # update rex-agent-resume from GitHub
 rex-resume install-hook agy              # safely merge the OSC 7577 hook into ~/.gemini/config/hooks.json
 rex-resume uninstall-hook agy            # remove only the rex-program-resume hook entry
+rex-resume wait-ready [--agent NAME]     # wait until proxy & upstream HTTPS respond
+rex-resume install-shell-wait            # install boot-time proxy readiness guard in ~/.zshrc or ~/.bashrc
 ```
 
 ## Notes

@@ -33,7 +33,7 @@ Rex 自带 Program Resume 协议（`resume.trust` + `OSC 7577`），但重度并
 curl -fsSL https://raw.githubusercontent.com/wuyuxiangX/rex-agent-resume/main/install.sh | sh
 ```
 
-*（重新执行同一命令即可升级；卸载运行 `~/.local/share/rex-agent-resume/uninstall.sh`。）*
+*（后续直接运行 `rex-resume update` 即可升级，或 `rex-resume update --check` 检查更新；卸载运行 `~/.local/share/rex-agent-resume/uninstall.sh`。）*
 
 ## 使用方式
 
@@ -70,6 +70,7 @@ require("rex-agent-resume").setup{
 
 ```sh
 rex-resume doctor             # 检查生效规则数、已安装 Agent、agy Hook 与代理状态
+rex-resume update             # 一键更新到最新版本（加 --check 仅检查）
 rex config check              # 查看 Rex 解析到的全部恢复规则明细
 ```
 
