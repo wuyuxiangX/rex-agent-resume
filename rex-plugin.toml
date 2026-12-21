@@ -1,6 +1,6 @@
 id = "wuyuxiangX.rex-agent-resume"
 name = "rex-agent-resume"
-version = "0.1.0"
+version = "0.2.0"
 description = "Restore AI coding agent sessions (agy, codex, pi, claude, gemini, opencode, copilot, crush, vibe) exactly as you left them across Rex restarts — permissions, flags, proxy env, and OSC 7577 hooks."
 license = "MIT"
 config = "lua/init.lua"

@@ -22,6 +22,7 @@ Rex 自带 Program Resume 协议（`resume.trust` + `OSC 7577`），但重度并
 - **权限原样恢复、绝不误提权** — 普通启动的 Agent 重启后仍是普通模式；带 `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `--full-auto` / `--dangerously-skip-permissions` / `--approve` 启动的，重启后原样带着权限、模型和配置参数回来。
 - **连续重启 N 次不掉线** — 同时覆盖「首次启动态」与「已恢复态（`codex resume --last` / `pi --continue` / `agy --resume <uuid>`）」+ `detect = true`，即便重启后没发新消息、再重启多次也不丢对话。
 - **代理与环境变量不丢失** — 自动保留 `http_proxy` / `https_proxy` / `all_proxy` / `no_proxy` 及各 Agent 配置目录变量；本地代理只写在 `.zshrc` 时，也只需补一行 `proxy = "http://127.0.0.1:7890"` 即可让后台探测恢复不断网。
+- **开机代理与上游 HTTPS 就绪护航（防 `EOF`）** — 电脑重启时 Rex Server 往往比本地代理（Clash / Mihomo / Surge）上游节点更早拉起恢复进程，仅靠端口监听检测会误判导致启动鉴权/Eligibility Check 报 `EOF` 并被进程缓存。内置 `rex-resume wait-ready` 护航钩子（普通终端零开销）会确认真正打通上游 HTTPS 响应并错峰拉起，彻底告别冷启动 `EOF`。
 - **`agy` 自动接入 OSC 7577 精确 UUID 上报** — 安装时自动往 `~/.gemini/config/hooks.json` 无损合并 HMAC 签名 PTY Hook（不覆盖原有 hooks），精准续上每个 Tab 原本的对话。
 
 ## 一键安装

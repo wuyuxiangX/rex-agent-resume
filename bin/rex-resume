@@ -9,16 +9,27 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HOOK_KEY = "rex-program-resume"
+SHELL_BLOCK_START = "# >>> rex-resume-proxy-wait >>>"
+SHELL_BLOCK_END = "# <<< rex-resume-proxy-wait <<<"
 DEFAULT_AGY_HOOKS = "~/.gemini/config/hooks.json"
 DEFAULT_AGY_HOOK_BIN = "~/.local/bin/rex-agy-resume-hook"
 KNOWN_AGENTS = ["agy", "codex", "pi", "claude", "gemini", "opencode", "copilot", "crush", "vibe"]
+AGENT_PROBE_URLS = {
+    "agy": "https://daily-cloudcode-pa.googleapis.com/",
+    "gemini": "https://daily-cloudcode-pa.googleapis.com/",
+    "claude": "https://api.anthropic.com/",
+    "codex": "https://api.openai.com/",
+}
+DEFAULT_PROBE_URL = "https://www.gstatic.com/generate_204"
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -120,6 +131,311 @@ def cmd_uninstall_hook(args: argparse.Namespace) -> None:
     print(f"Removed {HOOK_KEY} hook from {shorten_home(hooks_file)}")
 
 
+def rex_config_file() -> str:
+    return os.environ.get("REX_CONFIG") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "rex", "init.lua"
+    )
+
+
+def configured_proxy_from_lua(cfg_file: Optional[str] = None) -> str:
+    path = cfg_file or rex_config_file()
+    if not os.path.isfile(path):
+        return ""
+    try:
+        text = open(path, "r", encoding="utf-8", errors="ignore").read()
+    except Exception:
+        return ""
+    m = re.search(
+        r'require\s*\(?\s*["\']rex-agent-resume["\']\s*\)?\s*\.setup\s*\{([\s\S]*?)\}',
+        text,
+    )
+    if not m:
+        return ""
+    body = m.group(1)
+    m_str = re.search(r'\bproxy\s*=\s*["\']([^"\']+)["\']', body)
+    if m_str:
+        val = m_str.group(1).strip()
+        if val and val != "auto":
+            return val
+    m_tbl = re.search(r'\bproxy\s*=\s*\{([^}]*)\}', body)
+    if m_tbl:
+        for key in ("https", "https_proxy", "http", "http_proxy", "all", "all_proxy"):
+            km = re.search(rf'\b{key}\s*=\s*["\']([^"\']+)["\']', m_tbl.group(1))
+            if km and km.group(1).strip():
+                return km.group(1).strip()
+    return ""
+
+
+def probe_http_ready(url: str, proxy: str = "", max_time: float = 4.0) -> Tuple[bool, str]:
+    curl = shutil.which("curl") or "/usr/bin/curl"
+    if not os.path.isfile(curl):
+        return (True, "no-curl")
+    cmd = [
+        curl,
+        "-sS",
+        "--connect-timeout",
+        "2",
+        "--max-time",
+        str(max_time),
+        "-o",
+        os.devnull,
+        "-w",
+        "%{http_code}",
+    ]
+    env = os.environ.copy()
+    if proxy:
+        cmd.extend(["--proxy", proxy])
+        # Avoid curl accidentally preferring socks5 all_proxy over an explicit http_proxy URL.
+        for k in ("all_proxy", "ALL_PROXY"):
+            env.pop(k, None)
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=max_time + 2.0, env=env)
+        code = (p.stdout or "").strip()
+        if p.returncode == 0 and code.isdigit() and 100 <= int(code) <= 599:
+            return (True, code)
+        err = (p.stderr or "").strip().splitlines()
+        return (False, err[-1] if err else f"http={code or '000'} rc={p.returncode}")
+    except Exception as e:
+        return (False, str(e))
+
+
+def cmd_wait_ready(args: argparse.Namespace) -> None:
+    agent = (args.agent or "").strip().lower()
+    url = args.url or AGENT_PROBE_URLS.get(agent, DEFAULT_PROBE_URL)
+    proxy = (
+        (args.proxy or "").strip()
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("http_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or configured_proxy_from_lua()
+    )
+    timeout = max(1.0, float(args.timeout))
+
+    interrupted = False
+
+    def _on_sigint(_signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    prev_sigint = signal.signal(signal.SIGINT, _on_sigint)
+    try:
+        ok, detail = probe_http_ready(url, proxy=proxy, max_time=3.0)
+        if ok:
+            return
+
+        deadline = time.monotonic() + timeout
+        via = f" via {proxy}" if proxy else ""
+        host = re.sub(r"^https?://([^/]+).*$", r"\1", url)
+        sys.stderr.write(f"[rex-resume] waiting for network/proxy ({host}{via})...\n")
+        sys.stderr.flush()
+
+        consecutive_ok = 0
+        while not interrupted and time.monotonic() < deadline:
+            time.sleep(1.2)
+            if interrupted:
+                break
+            ok, detail = probe_http_ready(url, proxy=proxy, max_time=3.5)
+            if ok:
+                consecutive_ok += 1
+                if consecutive_ok >= 2:
+                    break
+                time.sleep(0.4)
+            else:
+                consecutive_ok = 0
+
+        if consecutive_ok >= 2:
+            if args.stagger:
+                # Deterministic small stagger per restored pane so parallel agents don't storm OAuth/SQLite at boot.
+                delay = 0.4 + ((os.getppid() % 10) * 0.35)
+                time.sleep(delay)
+            sys.stderr.write("[rex-resume] network/proxy ready, resuming session.\n")
+            sys.stderr.flush()
+        elif not interrupted:
+            sys.stderr.write(
+                f"[rex-resume] timed out waiting after {int(timeout)}s ({detail}); launching anyway.\n"
+            )
+            sys.stderr.flush()
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+
+
+def shell_rc_path(shell_name: str, explicit_file: str = "") -> str:
+    if explicit_file:
+        return os.path.expanduser(explicit_file)
+    if shell_name == "bash":
+        for cand in ("~/.bashrc", "~/.bash_profile"):
+            p = os.path.expanduser(cand)
+            if os.path.exists(p):
+                return p
+        return os.path.expanduser("~/.bashrc")
+    return os.path.expanduser("~/.zshrc")
+
+
+def build_shell_wait_block(shell_name: str, fallback_proxy: str = "") -> str:
+    agents_pat = "|".join(KNOWN_AGENTS)
+    proxy_literal = fallback_proxy.replace("'", "")
+    if shell_name == "bash":
+        fallback_line = (
+            f'    [ -z "$_rr_proxy" ] && _rr_proxy=\'{proxy_literal}\''
+            if proxy_literal
+            else '    [ -z "$_rr_proxy" ] && [ -x "$_rr_cli" ] && _rr_proxy="$("$_rr_cli" print-proxy 2>/dev/null || true)"'
+        )
+        return "\n".join(
+            [
+                SHELL_BLOCK_START,
+                "# Wait for local proxy & upstream HTTPS before Rex resumes AI coding agents after reboot.",
+                "# Zero overhead on normal interactive shells (only triggers when Rex sets rex_argv).",
+                'if [ "${#rex_argv[@]}" -gt 0 ] 2>/dev/null; then',
+                '  _rr_bin=""',
+                '  for _rr_arg in "${rex_argv[@]}"; do',
+                '    case "$_rr_arg" in env|/usr/bin/env|*=*) continue ;; *) _rr_bin="${_rr_arg##*/}"; break ;; esac',
+                "  done",
+                f'  case "$_rr_bin" in {agents_pat})',
+                '    _rr_cli="$(command -v rex-resume 2>/dev/null || printf "%s" "$HOME/.local/bin/rex-resume")"',
+                '    _rr_proxy=""',
+                '    for _rr_v in "${rex_vars[@]}" "${rex_argv[@]}"; do',
+                '      case "$_rr_v" in https_proxy=*|HTTPS_PROXY=*|http_proxy=*|HTTP_PROXY=*) _rr_proxy="${_rr_v#*=}"; break ;; esac',
+                "    done",
+                '    [ -z "$_rr_proxy" ] && _rr_proxy="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}"',
+                fallback_line,
+                '    if [ -x "$_rr_cli" ]; then',
+                '      if [ -n "$_rr_proxy" ]; then',
+                '        "$_rr_cli" wait-ready --agent "$_rr_bin" --stagger --proxy "$_rr_proxy"',
+                "      else",
+                '        "$_rr_cli" wait-ready --agent "$_rr_bin" --stagger',
+                "      fi",
+                "    fi",
+                '    if [ -n "$_rr_proxy" ] && [ -z "${https_proxy:-}${HTTPS_PROXY:-}" ] && [[ "${rex_vars[*]} ${rex_argv[*]}" != *https_proxy=* ]]; then',
+                '      export https_proxy="$_rr_proxy" http_proxy="$_rr_proxy"',
+                '      _rr_hp="${_rr_proxy#http://}"; _rr_hp="${_rr_hp#https://}"',
+                '      [ "$_rr_hp" != "$_rr_proxy" ] && export all_proxy="socks5://$_rr_hp"',
+                "    fi",
+                "    ;;",
+                "  esac",
+                "  unset _rr_bin _rr_arg _rr_v _rr_proxy _rr_cli _rr_hp",
+                "fi",
+                SHELL_BLOCK_END,
+            ]
+        )
+
+    fallback_line = (
+        f'        [[ -z "$p" ]] && p=\'{proxy_literal}\''
+        if proxy_literal
+        else '        [[ -z "$p" && -x "$rr" ]] && p="$("$rr" print-proxy 2>/dev/null)"'
+    )
+    return "\n".join(
+        [
+            SHELL_BLOCK_START,
+            "# Wait for local proxy & upstream HTTPS before Rex resumes AI coding agents after reboot.",
+            "# Zero overhead on normal interactive shells (only triggers when Rex sets rex_argv).",
+            "if (( ${#rex_argv[@]} > 0 )); then",
+            "  () {",
+            '    builtin local arg bin="" v p="" rr="" hp=""',
+            '    for arg in "${rex_argv[@]}"; do',
+            '      case "$arg" in',
+            "        env|/usr/bin/env|*=*) continue ;;",
+            '        *) bin="${arg:t}"; break ;;',
+            "      esac",
+            "    done",
+            '    case "$bin" in',
+            f"      {agents_pat})",
+            '        rr="$(command -v rex-resume 2>/dev/null || print -r -- "$HOME/.local/bin/rex-resume")"',
+            '        for v in "${rex_vars[@]-}" "${rex_argv[@]}"; do',
+            '          case "$v" in',
+            '            https_proxy=*|HTTPS_PROXY=*|http_proxy=*|HTTP_PROXY=*) p="${v#*=}"; break ;;',
+            "          esac",
+            "        done",
+            '        [[ -z "$p" ]] && p="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}"',
+            fallback_line,
+            '        if [[ -x "$rr" ]]; then',
+            '          if [[ -n "$p" ]]; then',
+            '            "$rr" wait-ready --agent "$bin" --stagger --proxy "$p"',
+            "          else",
+            '            "$rr" wait-ready --agent "$bin" --stagger',
+            "          fi",
+            "        fi",
+            '        if [[ -n "$p" && "${rex_vars[*]-} ${rex_argv[*]}" != *https_proxy=* && -z "${https_proxy-}${HTTPS_PROXY-}" ]]; then',
+            '          export https_proxy="$p" http_proxy="$p"',
+            '          hp="${p#http://}"; hp="${hp#https://}"',
+            '          [[ "$hp" != "$p" ]] && export all_proxy="socks5://$hp"',
+            "        fi",
+            "        ;;",
+            "    esac",
+            "  }",
+            "fi",
+            SHELL_BLOCK_END,
+        ]
+    )
+
+
+def strip_shell_wait_block(text: str) -> str:
+    pattern = re.compile(
+        r"\n?" + re.escape(SHELL_BLOCK_START) + r"[\s\S]*?" + re.escape(SHELL_BLOCK_END) + r"\n?",
+        re.M,
+    )
+    cleaned = pattern.sub("\n", text)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).rstrip() + ("\n" if cleaned.strip() else "")
+
+
+def cmd_install_shell_wait(args: argparse.Namespace) -> None:
+    shell_name = args.shell or ("bash" if os.path.basename(os.environ.get("SHELL", "")) == "bash" else "zsh")
+    rc_path = shell_rc_path(shell_name, args.rc_file or "")
+    fallback_proxy = (args.proxy or "").strip()
+    block = build_shell_wait_block(shell_name, fallback_proxy=fallback_proxy)
+
+    existing = ""
+    if os.path.exists(rc_path):
+        with open(rc_path, "r", encoding="utf-8", errors="ignore") as f:
+            existing = f.read()
+
+    base = strip_shell_wait_block(existing) if SHELL_BLOCK_START in existing else existing
+    if base and not base.endswith("\n"):
+        base += "\n"
+    sep = "\n" if base and not base.endswith("\n\n") else ""
+    updated = base + sep + block + "\n"
+
+    parent = os.path.dirname(os.path.abspath(rc_path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".rc-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(updated)
+        if os.path.exists(rc_path):
+            os.chmod(tmp, os.stat(rc_path).st_mode & 0o777)
+        os.replace(tmp, rc_path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+    print(f"Installed boot-time proxy/network readiness guard in {shorten_home(rc_path)}")
+
+
+def cmd_uninstall_shell_wait(args: argparse.Namespace) -> None:
+    shell_name = args.shell or ("bash" if os.path.basename(os.environ.get("SHELL", "")) == "bash" else "zsh")
+    rc_path = shell_rc_path(shell_name, args.rc_file or "")
+    if not os.path.exists(rc_path):
+        print(f"No rc file at {shorten_home(rc_path)}")
+        return
+    with open(rc_path, "r", encoding="utf-8", errors="ignore") as f:
+        existing = f.read()
+    if SHELL_BLOCK_START not in existing:
+        print(f"Shell wait guard not present in {shorten_home(rc_path)}")
+        return
+    cleaned = strip_shell_wait_block(existing)
+    with open(rc_path, "w", encoding="utf-8") as f:
+        f.write(cleaned)
+    print(f"Removed boot-time proxy/network readiness guard from {shorten_home(rc_path)}")
+
+
+def cmd_print_proxy(_args: argparse.Namespace) -> None:
+    val = configured_proxy_from_lua()
+    if val:
+        print(val)
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     checks: List[Dict[str, Any]] = []
     failed = 0
@@ -145,9 +461,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     else:
         record(False, "rex", "rex CLI not found")
 
-    cfg_file = os.environ.get("REX_CONFIG") or os.path.join(
-        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "rex", "init.lua"
-    )
+    cfg_file = rex_config_file()
     cfg_dir = os.path.dirname(cfg_file)
     lua_mod = os.path.join(cfg_dir, "rex-agent-resume", "init.lua")
     has_req = False
@@ -195,12 +509,40 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             f"OSC 7577 hook active in {shorten_home(hooks_path)}" if (hook_wired and bin_ok) else "run: rex-resume install-hook agy",
         )
 
-    # Proxy environment visibility
-    p_val = os.environ.get("https_proxy") or os.environ.get("http_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+    # Shell boot-time proxy/network readiness guard check
+    shell_name = "bash" if os.path.basename(os.environ.get("SHELL", "")) == "bash" else "zsh"
+    rc_path = shell_rc_path(shell_name)
+    has_wait_guard = False
+    if os.path.isfile(rc_path):
+        try:
+            rc_txt = open(rc_path, "r", encoding="utf-8", errors="ignore").read()
+            has_wait_guard = SHELL_BLOCK_START in rc_txt and "wait-ready" in rc_txt
+        except Exception:
+            pass
+    record(
+        True,
+        "shell-wait",
+        f"active in {shorten_home(rc_path)}" if has_wait_guard else "not installed (optional: rex-resume install-shell-wait)",
+    )
+
+    # Proxy environment visibility & live HTTPS probe
+    lua_proxy = configured_proxy_from_lua(cfg_file)
+    p_val = (
+        os.environ.get("https_proxy")
+        or os.environ.get("http_proxy")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("HTTP_PROXY")
+        or lua_proxy
+    )
     if p_val:
-        record(True, "proxy", f"shell proxy detected ({p_val}); pass proxy = \"{p_val}\" in setup{{}} if Rex Server lacks shell env")
+        probe_ok, probe_detail = probe_http_ready(AGENT_PROBE_URLS["agy"] if agy_present else DEFAULT_PROBE_URL, proxy=p_val, max_time=4.0)
+        record(
+            probe_ok,
+            "proxy",
+            f"{p_val} reachable (HTTP {probe_detail})" if probe_ok else f"{p_val} probe failed ({probe_detail})",
+        )
     else:
-        record(True, "proxy", "direct connection (no shell proxy set)")
+        record(True, "proxy", "direct connection (no shell/config proxy set)")
 
     if args.json:
         print(json.dumps({"ok": failed == 0, "checks": checks}, ensure_ascii=False))
@@ -226,6 +568,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_uh.add_argument("agent", choices=["agy"], help="Target agent")
     p_uh.add_argument("--hooks-file", default=DEFAULT_AGY_HOOKS, help=f"Hooks JSON file (default: {DEFAULT_AGY_HOOKS})")
     p_uh.set_defaults(func=cmd_uninstall_hook)
+
+    p_wr = sub.add_parser("wait-ready", help="Wait until proxy & upstream HTTPS respond before launching a resumed agent")
+    p_wr.add_argument("--agent", default="", help="Agent name (used to choose the matching upstream probe URL)")
+    p_wr.add_argument("--proxy", default="", help="Explicit proxy URL (defaults to env or Rex init.lua)")
+    p_wr.add_argument("--url", default="", help="Custom HTTPS probe URL")
+    p_wr.add_argument("--timeout", type=float, default=60.0, help="Maximum seconds to wait (default: 60)")
+    p_wr.add_argument("--stagger", action="store_true", help="Stagger launch slightly after cold-boot wait to avoid thundering herd")
+    p_wr.set_defaults(func=cmd_wait_ready)
+
+    p_isw = sub.add_parser("install-shell-wait", help="Install boot-time proxy/network readiness guard in ~/.zshrc or ~/.bashrc")
+    p_isw.add_argument("--shell", choices=["zsh", "bash"], default="", help="Target shell (default: auto-detect)")
+    p_isw.add_argument("--rc-file", default="", help="Explicit shell rc file path")
+    p_isw.add_argument("--proxy", default="", help="Fallback proxy URL (defaults to proxy configured in Rex init.lua)")
+    p_isw.set_defaults(func=cmd_install_shell_wait)
+
+    p_usw = sub.add_parser("uninstall-shell-wait", help="Remove boot-time proxy/network readiness guard from shell rc")
+    p_usw.add_argument("--shell", choices=["zsh", "bash"], default="", help="Target shell (default: auto-detect)")
+    p_usw.add_argument("--rc-file", default="", help="Explicit shell rc file path")
+    p_usw.set_defaults(func=cmd_uninstall_shell_wait)
+
+    p_pp = sub.add_parser("print-proxy", help="Print the proxy URL configured in Rex init.lua (if any)")
+    p_pp.set_defaults(func=cmd_print_proxy)
 
     return p
 

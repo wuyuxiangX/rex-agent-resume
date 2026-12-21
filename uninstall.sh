@@ -7,6 +7,7 @@ bindir="${PREFIX:-$HOME/.local}/bin"
 
 if [ -x "$bindir/rex-resume" ]; then
   "$bindir/rex-resume" uninstall-hook agy >/dev/null 2>&1 || true
+  "$bindir/rex-resume" uninstall-shell-wait >/dev/null 2>&1 || true
 fi
 
 rm -f "$bindir/rex-resume" "$bindir/rex-agy-resume-hook"
