@@ -142,10 +142,12 @@ local function setup_agy(make_env, preserve_permissions)
     ["--log-file"] = { "keep", values = 1 },
     ["--mode"] = { "keep", values = 1 },
     ["--model"] = { "keep", values = 1 },
+    ["--no-server"] = "keep",
     ["--project"] = { "keep", values = 1 },
     ["--remote-agent"] = "keep",
     ["--remote-control"] = "keep",
     ["--sandbox"] = "keep",
+    ["--server"] = "keep",
     ["--settings"] = { "keep", values = 1 },
     ["-c"] = "drop",
     ["--continue"] = "drop",
@@ -154,15 +156,17 @@ local function setup_agy(make_env, preserve_permissions)
     ["--conversation"] = { "drop", values = 1 },
     ["-i"] = { "drop", values = 1 },
     ["--prompt-interactive"] = { "drop", values = 1 },
+    ["--hub"] = "drop",
+    ["--hub-port"] = { "drop", values = 1 },
     ["--new-project"] = "drop",
   }
 
   rex.set("resume.trust.agy", {
     command = { "agy", "--resume", rex.match.uuid },
     except = {
-      "acp", "agent", "agents", "changelog", "conversations",
+      "acp", "agent", "agents", "agentview", "changelog", "conversations",
       "help", "install", "login", "logout", "mcp", "mic-serve",
-      "models", "plugin", "plugins", "remote-control", "update", "usage",
+      "models", "plugin", "plugins", "remote-control", "server", "update", "usage",
     },
     flags = flags,
     env = make_env(),

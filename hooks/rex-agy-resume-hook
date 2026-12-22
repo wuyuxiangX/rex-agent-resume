@@ -2,18 +2,25 @@
 """
 Antigravity CLI (agy) -> Rex Program Resume Protocol (OSC 7577) hook.
 
-Reports `agy --resume <conversationId>` to the owning Rex terminal PTY once per
-(agy_pid, conversationId) so Rex Server restarts automatically resume the exact
-conversation UUID in the exact worktree tab.
+Reports `agy --resume <conversationId>` to the owning Rex terminal PTY whenever
+the active *root* user conversation changes so Rex Server restarts resume the
+exact conversation UUID in the exact worktree tab.
+
+Explicitly ignores subagents and /swarm workers so background child trajectories
+never hijack the owning terminal's resume UUID.
 """
+from __future__ import annotations
+
 import base64
 import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from typing import Any, Dict
 
 
 def finish() -> None:
@@ -36,12 +43,126 @@ def find_rex() -> str:
     return "rex"
 
 
+def infer_app_data_dir(payload: Dict[str, Any]) -> str:
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    for key in ("transcriptPath", "artifactDirectoryPath"):
+        p = str(payload.get(key) or "")
+        marker = f"{os.sep}brain{os.sep}"
+        if marker in p:
+            return p.split(marker, 1)[0]
+    return os.path.expanduser("~/.gemini/antigravity-cli")
+
+
+def is_subagent_in_db(app_data_dir: str, conv_id: str) -> bool:
+    """Return True if agy's conversation_summaries.db marks conv_id as a child/subagent."""
+    db_path = os.path.join(app_data_dir, "conversation_summaries.db")
+    if not os.path.isfile(db_path):
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.3)
+        cur = conn.cursor()
+        try:
+            row = cur.execute(
+                "SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            if row and row[0]:
+                return True
+        except sqlite3.Error:
+            pass
+        try:
+            row = cur.execute(
+                "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            if row:
+                parent_cid, depth = row[0] or "", row[1] or 0
+                if parent_cid or int(depth) > 0:
+                    return True
+        except sqlite3.Error:
+            pass
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return False
+
+
+def transcript_step0_source(app_data_dir: str, payload: Dict[str, Any], conv_id: str) -> str:
+    """Return step-0 `source` from transcript.jsonl (e.g. 'USER_EXPLICIT' or 'SYSTEM'), or '' if unavailable."""
+    candidates = []
+    tp = str(payload.get("transcriptPath") or "").strip()
+    if tp:
+        candidates.append(os.path.expanduser(tp))
+    candidates.append(
+        os.path.join(app_data_dir, "brain", conv_id, ".system_generated", "logs", "transcript.jsonl")
+    )
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                first_line = f.readline().strip()
+            if not first_line:
+                return ""
+            obj = json.loads(first_line)
+            return str(obj.get("source") or "")
+        except Exception:
+            return ""
+    return ""
+
+
+def is_child_conversation(payload: Dict[str, Any], conv_id: str) -> bool:
+    """Multi-layer check to reject subagents, /swarm workers, and non-user background trajectories."""
+    # 1. Explicit root conversation ID from agy environment or source metadata.
+    root_env = os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", "").strip()
+    if root_env and root_env != conv_id:
+        return True
+    src_meta = os.environ.get("ANTIGRAVITY_SOURCE_METADATA", "").strip()
+    if src_meta:
+        try:
+            meta = json.loads(src_meta)
+            meta_root = str(meta.get("rootConversationId") or "").strip()
+            if meta_root and meta_root != conv_id:
+                return True
+        except Exception:
+            pass
+
+    # 2. Authoritative parent / nesting_depth check in agy's SQLite index (catches forked workers too).
+    app_data_dir = infer_app_data_dir(payload)
+    if is_subagent_in_db(app_data_dir, conv_id):
+        return True
+
+    # 3. Transcript step-0 origin check: real user sessions start with USER_EXPLICIT; subagents and
+    #    swarm workers start with SYSTEM. If the transcript doesn't exist yet (e.g. early SessionStart),
+    #    require non-empty lastUserInput so premature subagent SessionStart events never leak through.
+    src0 = transcript_step0_source(app_data_dir, payload, conv_id)
+    if src0:
+        if src0 != "USER_EXPLICIT":
+            return True
+    elif not str(payload.get("lastUserInput") or "").strip():
+        return True
+
+    return False
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
     except Exception:
         payload = {}
+
+    if not isinstance(payload, dict):
+        finish()
+        return
 
     # On PreInvocation, only run on the first model call of a turn (fast path).
     if payload.get("hookEventName") == "PreInvocation" and payload.get("invocationNum", 0) != 0:
@@ -50,17 +171,27 @@ def main() -> None:
 
     token = os.environ.get("OSC7577_TOKEN")
     block = os.environ.get("REX_BLOCK")
-    conv_id = payload.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    conv_id = str(payload.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
     if not token or not block or not conv_id:
         finish()
         return
 
-    # Keyed by parent PID + conversationId so each process reports once and automatically
-    # re-reports if agy or Rex Server restarts with a new PID.
-    marker = f"/tmp/rex-agy-7577-{os.getppid()}-{conv_id}"
-    if os.path.exists(marker):
+    # Never let a subagent or /swarm worker overwrite the owning terminal's resume UUID.
+    if is_child_conversation(payload, conv_id):
         finish()
         return
+
+    # Single state file per agy process storing the last reported root conversationId so
+    # switching A -> B -> A via /resume or /new always updates Rex cleanly without spam.
+    marker = f"/tmp/rex-agy-7577-{os.getppid()}"
+    try:
+        if os.path.isfile(marker):
+            with open(marker, "r", encoding="utf-8", errors="ignore") as mf:
+                if mf.read().strip() == conv_id:
+                    finish()
+                    return
+    except Exception:
+        pass
 
     try:
         proc_raw = subprocess.check_output(
@@ -87,7 +218,7 @@ def main() -> None:
             finish()
             return
 
-        argv = ["agy", "--resume", str(conv_id)]
+        argv = ["agy", "--resume", conv_id]
         argv_enc = ",".join(
             base64.b64encode(a.encode("utf-8")).decode("ascii") for a in argv
         )
@@ -99,8 +230,10 @@ def main() -> None:
         with open(tty_path, "wb", buffering=0) as f:
             f.write(seq.encode("ascii"))
 
-        with open(marker, "w", encoding="utf-8") as mf:
-            mf.write(str(pid))
+        tmp_marker = f"{marker}.tmp.{os.getpid()}"
+        with open(tmp_marker, "w", encoding="utf-8") as mf:
+            mf.write(conv_id)
+        os.replace(tmp_marker, marker)
     except Exception:
         pass
 

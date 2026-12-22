@@ -16,7 +16,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 DEFAULT_REPO = "wuyuxiangX/rex-agent-resume"
 HOOK_KEY = "rex-program-resume"
 SHELL_BLOCK_START = "# >>> rex-resume-proxy-wait >>>"
