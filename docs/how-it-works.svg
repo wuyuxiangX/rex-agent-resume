@@ -37,7 +37,7 @@
   <text class="mono" x="60" y="219">pi --approve / pi</text>
 
   <rect class="pill" x="48" y="240" width="204" height="34" rx="7"/>
-  <text class="mono" x="60" y="261">+ claude · gemini · opencode ...</text>
+  <text class="mono" x="60" y="261">+ claude · gemini · 4 more</text>
 
   <!-- Arrow 1 -->
   <path class="arrow-or" d="M 274 170 L 326 170" marker-end="url(#ah-or)"/>
