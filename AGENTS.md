@@ -1,22 +1,29 @@
-# rex-agent-resume (`rex-resume` CLI) for coding agents
+# Agent CLI Guide for `rex-agent-resume`
 
-`rex-agent-resume` ensures coding agents (`agy`, `codex`, `pi`, `claude`, `gemini`,
-`opencode`, `copilot`, `crush`, `vibe`) restore cleanly — with their exact session,
-permission tier, flags, and proxy environment — whenever [Rex](https://www.superlogical.com/rex) restarts.
+Quick reference for coding agents managing or troubleshooting `rex-agent-resume`.
 
-## CLI commands
+## Commands
 
 ```sh
-rex-resume doctor [--json]               # verify active Rex resume rules, installed agents, and agy hook
-rex-resume update [--check] [--force]    # update rex-agent-resume from GitHub
-rex-resume install-hook agy              # safely merge the OSC 7577 hook into ~/.gemini/config/hooks.json
-rex-resume uninstall-hook agy            # remove only the rex-program-resume hook entry
-rex-resume wait-ready [--agent NAME]     # wait until proxy & upstream HTTPS respond
-rex-resume install-shell-wait            # install boot-time proxy readiness guard in ~/.zshrc or ~/.bashrc
+rex-resume doctor                  # Full health check (JSON with --json)
+rex-resume hooks                   # Inspect resolved before/env/wrap/after lifecycle pipeline
+rex-resume hooks --agent agy       # Inspect lifecycle plan for a single agent (--json supported)
+rex-resume install-hooks           # Install/upgrade the lightweight ~/.zshrc or ~/.bashrc lifecycle hook
+rex-resume uninstall-hooks         # Remove the lifecycle hook from shell rc
+rex-resume install-hook agy        # Wire agy OSC 7577 hook into ~/.gemini/config/hooks.json
+rex-resume uninstall-hook agy      # Remove agy OSC 7577 hook
+rex-resume wait-ready --agent agy  # Built-in pre-hook preset: wait for network/proxy HTTPS readiness
+rex-resume update [--check|--force] # Self-update from GitHub
+rex config check                   # Verify all resume.trust.* rules loaded by Rex
 ```
 
-## Notes
+## Lifecycle Slots (`~/.config/rex/init.lua`)
 
-- Zero-config default: `require("rex-agent-resume").setup{}` restores everything as launched without escalating normal sessions.
-- If the user relies on a local shell proxy that Rex Server (LaunchServices) does not inherit, set `proxy = "http://127.0.0.1:PORT"` in `setup{}`.
-- Verify rules anytime with `rex config check`.
+`require("rex-agent-resume").setup{ ... }` writes the resolved lifecycle manifest to `~/.config/rex/rex-agent-resume/lifecycle.json` whenever Rex loads `init.lua`:
+
+- `env`: static env vars injected on resume (never clobbers vars explicitly present in `rex_vars`)
+- `before_resume`: ordered list of presets (`"proxy_wait"`, `"direnv"`) or shell commands run in the resuming shell prior to `exec`
+- `wrap`: command wrapper argv prepended to `rex_argv` (e.g. `{ "caffeinate", "-i" }`)
+- `after_resume`: shell commands run after the resumed agent exits (receives `REX_RESUME_AGENT`, `REX_RESUME_EXIT_CODE`, `REX_RESUME_CWD`; zero wrapper overhead when empty)
+- `per_agent`: per-agent overrides/additions (`before_resume = false` disables global pre-hooks for that agent)
+- Drop-in directories: `~/.config/rex/resume-hooks.d/{before,after}/` and `<phase>/<agent>/` (`*.source.sh` sourced in-shell; executable files executed directly)

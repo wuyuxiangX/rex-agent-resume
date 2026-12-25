@@ -57,8 +57,8 @@ if command -v agy >/dev/null 2>&1 || [ -d "$HOME/.gemini/config" ]; then
   "$bindir/rex-resume" install-hook agy --hook-bin "$bindir/rex-agy-resume-hook"
 fi
 
-# Install/update the boot-time proxy & upstream HTTPS readiness guard in the user's shell rc.
-"$bindir/rex-resume" install-shell-wait || true
+# Install/update the lightweight composable lifecycle hook dispatcher in the user's shell rc.
+"$bindir/rex-resume" install-hooks || true
 
 line='require("rex-agent-resume").setup{}'
 mkdir -p "$config"

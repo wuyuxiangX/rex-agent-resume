@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-rex-resume: Diagnostic & hook manager CLI for the rex-agent-resume Rex plugin.
+rex-resume: Diagnostics, OSC 7577 hook manager, and composable before/wrap/after
+lifecycle slot runner for the rex-agent-resume Rex plugin.
 """
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -16,11 +18,13 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.2.3"
+VERSION = "0.3.0"
 DEFAULT_REPO = "wuyuxiangX/rex-agent-resume"
 HOOK_KEY = "rex-program-resume"
-SHELL_BLOCK_START = "# >>> rex-resume-proxy-wait >>>"
-SHELL_BLOCK_END = "# <<< rex-resume-proxy-wait <<<"
+LEGACY_SHELL_BLOCK_START = "# >>> rex-resume-proxy-wait >>>"
+LEGACY_SHELL_BLOCK_END = "# <<< rex-resume-proxy-wait <<<"
+SHELL_BLOCK_START = "# >>> rex-resume-hooks >>>"
+SHELL_BLOCK_END = "# <<< rex-resume-hooks <<<"
 DEFAULT_AGY_HOOKS = "~/.gemini/config/hooks.json"
 DEFAULT_AGY_HOOK_BIN = "~/.local/bin/rex-agy-resume-hook"
 KNOWN_AGENTS = ["agy", "codex", "pi", "claude", "gemini", "opencode", "copilot", "crush", "vibe"]
@@ -31,6 +35,7 @@ AGENT_PROBE_URLS = {
     "codex": "https://api.openai.com/",
 }
 DEFAULT_PROBE_URL = "https://www.gstatic.com/generate_204"
+BUILTIN_PRESETS = ("proxy_wait", "direnv")
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -62,6 +67,24 @@ def find_rex_bin() -> Optional[str]:
     return None
 
 
+def rex_config_file() -> str:
+    return os.environ.get("REX_CONFIG") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "rex", "init.lua"
+    )
+
+
+def rex_config_dir() -> str:
+    return os.path.dirname(rex_config_file())
+
+
+def lifecycle_manifest_path() -> str:
+    return os.path.join(rex_config_dir(), "rex-agent-resume", "lifecycle.json")
+
+
+def hooks_dropin_root() -> str:
+    return os.path.join(rex_config_dir(), "resume-hooks.d")
+
+
 def atomic_write_json(path: str, data: Dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
@@ -88,6 +111,148 @@ def load_json_object(path: str) -> Dict[str, Any]:
     if not isinstance(obj, dict):
         raise ValueError(f"{path} must contain a JSON object")
     return obj
+
+
+def configured_proxy_from_lua(cfg_file: Optional[str] = None) -> str:
+    path = cfg_file or rex_config_file()
+    if not os.path.isfile(path):
+        return ""
+    try:
+        text = open(path, "r", encoding="utf-8", errors="ignore").read()
+    except Exception:
+        return ""
+    m = re.search(
+        r'require\s*\(?\s*["\']rex-agent-resume["\']\s*\)?\s*\.setup\s*\{([\s\S]*?)\}',
+        text,
+    )
+    if not m:
+        return ""
+    body = m.group(1)
+    m_str = re.search(r'\bproxy\s*=\s*["\']([^"\']+)["\']', body)
+    if m_str:
+        val = m_str.group(1).strip()
+        if val and val != "auto":
+            return val
+    m_tbl = re.search(r'\bproxy\s*=\s*\{([^}]*)\}', body)
+    if m_tbl:
+        for key in ("https", "https_proxy", "http", "http_proxy", "all", "all_proxy"):
+            km = re.search(rf'\b{key}\s*=\s*["\']([^"\']+)["\']', m_tbl.group(1))
+            if km and km.group(1).strip():
+                return km.group(1).strip()
+    return ""
+
+
+def _as_str_list(val: Any) -> List[str]:
+    if isinstance(val, str) and val:
+        return [val]
+    if isinstance(val, list):
+        return [str(x) for x in val if isinstance(x, str) and x]
+    return []
+
+
+def _as_env_dict(val: Any) -> Dict[str, str]:
+    if not isinstance(val, dict):
+        return {}
+    return {str(k): str(v) for k, v in val.items() if isinstance(k, str) and k and v is not None and str(v) != ""}
+
+
+def load_lifecycle_manifest() -> Dict[str, Any]:
+    path = lifecycle_manifest_path()
+    if os.path.isfile(path):
+        try:
+            data = load_json_object(path)
+            if data:
+                return data
+        except Exception:
+            pass
+    # Graceful fallback if Lua hasn't written lifecycle.json yet.
+    fallback_proxy = configured_proxy_from_lua()
+    env: Dict[str, str] = {}
+    before: List[str] = []
+    if fallback_proxy:
+        env["https_proxy"] = fallback_proxy
+        env["http_proxy"] = fallback_proxy
+        hp = re.sub(r"^https?://", "", fallback_proxy)
+        if hp != fallback_proxy:
+            env["all_proxy"] = f"socks5://{hp}"
+        before = ["proxy_wait"]
+    return {
+        "version": 1,
+        "agents": list(KNOWN_AGENTS),
+        "env": env,
+        "before_resume": before,
+        "wrap": [],
+        "after_resume": [],
+        "per_agent": {},
+        "proxy_wait_timeout": 60,
+    }
+
+
+def list_dropin_scripts(phase: str, agent: str = "", include_global: bool = True) -> List[str]:
+    root = hooks_dropin_root()
+    dirs: List[str] = []
+    if include_global:
+        dirs.append(os.path.join(root, phase))
+    if agent:
+        dirs.append(os.path.join(root, phase, agent))
+    scripts: List[str] = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            if name.startswith("."):
+                continue
+            full = os.path.join(d, name)
+            if os.path.isfile(full) and (os.access(full, os.X_OK) or name.endswith(".source.sh")):
+                scripts.append(full)
+    return scripts
+
+
+def resolve_agent_plan(manifest: Dict[str, Any], agent: str) -> Dict[str, Any]:
+    agents = _as_str_list(manifest.get("agents")) or list(KNOWN_AGENTS)
+    per_all = manifest.get("per_agent")
+    acfg = per_all.get(agent, {}) if isinstance(per_all, dict) and isinstance(per_all.get(agent), dict) else {}
+
+    env = _as_env_dict(manifest.get("env"))
+    env.update(_as_env_dict(acfg.get("env")))
+
+    disable_g_before = bool(acfg.get("disable_global_before"))
+    disable_g_wrap = bool(acfg.get("disable_global_wrap"))
+    disable_g_after = bool(acfg.get("disable_global_after"))
+
+    before = [] if disable_g_before else _as_str_list(manifest.get("before_resume"))
+    before = before + _as_str_list(acfg.get("before_resume"))
+
+    wrap = [] if disable_g_wrap else _as_str_list(manifest.get("wrap"))
+    wrap = wrap + _as_str_list(acfg.get("wrap"))
+
+    after = [] if disable_g_after else _as_str_list(manifest.get("after_resume"))
+    after = after + _as_str_list(acfg.get("after_resume"))
+
+    probe_url = ""
+    urls_map = manifest.get("proxy_wait_urls")
+    if isinstance(urls_map, dict) and isinstance(urls_map.get(agent), str):
+        probe_url = urls_map[agent]
+    elif isinstance(manifest.get("proxy_wait_url"), str):
+        probe_url = manifest["proxy_wait_url"]
+
+    try:
+        timeout = float(manifest.get("proxy_wait_timeout", 60))
+    except (TypeError, ValueError):
+        timeout = 60.0
+
+    return {
+        "agent": agent,
+        "enabled": agent in agents,
+        "env": env,
+        "before_resume": before,
+        "before_scripts": list_dropin_scripts("before", agent, include_global=not disable_g_before),
+        "wrap": wrap,
+        "after_resume": after,
+        "after_scripts": list_dropin_scripts("after", agent, include_global=not disable_g_after),
+        "proxy_wait_timeout": timeout,
+        "proxy_wait_url": probe_url,
+    }
 
 
 def cmd_install_hook(args: argparse.Namespace) -> None:
@@ -132,41 +297,6 @@ def cmd_uninstall_hook(args: argparse.Namespace) -> None:
     print(f"Removed {HOOK_KEY} hook from {shorten_home(hooks_file)}")
 
 
-def rex_config_file() -> str:
-    return os.environ.get("REX_CONFIG") or os.path.join(
-        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "rex", "init.lua"
-    )
-
-
-def configured_proxy_from_lua(cfg_file: Optional[str] = None) -> str:
-    path = cfg_file or rex_config_file()
-    if not os.path.isfile(path):
-        return ""
-    try:
-        text = open(path, "r", encoding="utf-8", errors="ignore").read()
-    except Exception:
-        return ""
-    m = re.search(
-        r'require\s*\(?\s*["\']rex-agent-resume["\']\s*\)?\s*\.setup\s*\{([\s\S]*?)\}',
-        text,
-    )
-    if not m:
-        return ""
-    body = m.group(1)
-    m_str = re.search(r'\bproxy\s*=\s*["\']([^"\']+)["\']', body)
-    if m_str:
-        val = m_str.group(1).strip()
-        if val and val != "auto":
-            return val
-    m_tbl = re.search(r'\bproxy\s*=\s*\{([^}]*)\}', body)
-    if m_tbl:
-        for key in ("https", "https_proxy", "http", "http_proxy", "all", "all_proxy"):
-            km = re.search(rf'\b{key}\s*=\s*["\']([^"\']+)["\']', m_tbl.group(1))
-            if km and km.group(1).strip():
-                return km.group(1).strip()
-    return ""
-
-
 def probe_http_ready(url: str, proxy: str = "", max_time: float = 4.0) -> Tuple[bool, str]:
     curl = shutil.which("curl") or "/usr/bin/curl"
     if not os.path.isfile(curl):
@@ -186,7 +316,6 @@ def probe_http_ready(url: str, proxy: str = "", max_time: float = 4.0) -> Tuple[
     env = os.environ.copy()
     if proxy:
         cmd.extend(["--proxy", proxy])
-        # Avoid curl accidentally preferring socks5 all_proxy over an explicit http_proxy URL.
         for k in ("all_proxy", "ALL_PROXY"):
             env.pop(k, None)
     cmd.append(url)
@@ -201,6 +330,16 @@ def probe_http_ready(url: str, proxy: str = "", max_time: float = 4.0) -> Tuple[
         return (False, str(e))
 
 
+def configured_proxy_from_manifest_or_lua(agent: str = "") -> str:
+    manifest = load_lifecycle_manifest()
+    plan = resolve_agent_plan(manifest, agent) if agent else {"env": _as_env_dict(manifest.get("env"))}
+    env = plan.get("env", {})
+    for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        if env.get(k):
+            return env[k]
+    return configured_proxy_from_lua()
+
+
 def cmd_wait_ready(args: argparse.Namespace) -> None:
     agent = (args.agent or "").strip().lower()
     url = args.url or AGENT_PROBE_URLS.get(agent, DEFAULT_PROBE_URL)
@@ -210,7 +349,7 @@ def cmd_wait_ready(args: argparse.Namespace) -> None:
         or os.environ.get("HTTPS_PROXY")
         or os.environ.get("http_proxy")
         or os.environ.get("HTTP_PROXY")
-        or configured_proxy_from_lua()
+        or configured_proxy_from_manifest_or_lua(agent)
     )
     timeout = max(1.0, float(args.timeout))
 
@@ -248,7 +387,6 @@ def cmd_wait_ready(args: argparse.Namespace) -> None:
 
         if consecutive_ok >= 2:
             if args.stagger:
-                # Deterministic small stagger per restored pane so parallel agents don't storm OAuth/SQLite at boot.
                 delay = 0.4 + ((os.getppid() % 10) * 0.35)
                 time.sleep(delay)
             sys.stderr.write("[rex-resume] network/proxy ready, resuming session.\n")
@@ -260,6 +398,124 @@ def cmd_wait_ready(args: argparse.Namespace) -> None:
             sys.stderr.flush()
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
+
+
+def cmd_shell_init(args: argparse.Namespace) -> None:
+    """Emit shell statements evaluated by ~/.zshrc or ~/.bashrc right before Rex execs rex_argv."""
+    agent = (args.agent or "").strip().lower()
+    shell_name = args.shell or "zsh"
+    if not agent:
+        return
+
+    manifest = load_lifecycle_manifest()
+    plan = resolve_agent_plan(manifest, agent)
+    if not plan["enabled"]:
+        return
+
+    existing_keys = set(k for k in (args.existing_keys or "").split(",") if k)
+    cli_path = os.path.realpath(sys.argv[0]) if os.path.exists(sys.argv[0]) else "rex-resume"
+
+    lines: List[str] = []
+    lines.append(f"export REX_RESUME_AGENT={shlex.quote(agent)} REX_RESUME_CWD=\"$PWD\" REX_RESUME_PHASE=before")
+
+    # 1. Inject configured static env vars (without overriding explicit per-pane rex_vars).
+    for k in sorted(plan["env"].keys()):
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            continue
+        if k in existing_keys:
+            continue
+        val = plan["env"][k]
+        lines.append(f"export {k}={shlex.quote(val)}")
+
+    # 2. Execute before_resume slots (presets + user shell commands) inside the resuming shell
+    #    so env mutations like `source .venv/bin/activate`, `direnv`, or `fnm use` persist into exec!
+    for step in plan["before_resume"]:
+        step_s = step.strip()
+        if not step_s:
+            continue
+        if step_s == "proxy_wait":
+            wcmd = [cli_path, "wait-ready", "--agent", agent, "--stagger", "--timeout", str(int(plan["proxy_wait_timeout"]))]
+            if plan["proxy_wait_url"]:
+                wcmd.extend(["--url", plan["proxy_wait_url"]])
+            lines.append(" ".join(shlex.quote(c) for c in wcmd))
+        elif step_s == "direnv":
+            lines.append(f'command -v direnv >/dev/null 2>&1 && eval "$(direnv export {shlex.quote(shell_name)})"')
+        else:
+            lines.append(step_s)
+
+    # 3. Execute drop-in scripts from ~/.config/rex/resume-hooks.d/before[/<agent>]/
+    for script in plan["before_scripts"]:
+        if script.endswith(".source.sh"):
+            lines.append(f"source {shlex.quote(script)}")
+        else:
+            lines.append(shlex.quote(script))
+
+    # 4. Apply command wrapper prefix (e.g., `wrap = { "caffeinate", "-i" }`)
+    if plan["wrap"]:
+        quoted_wrap = " ".join(shlex.quote(w) for w in plan["wrap"])
+        lines.append(f'rex_argv=({quoted_wrap} "${{rex_argv[@]}}")')
+
+    # 5. Apply after_resume wrapper ONLY when post-hooks actually exist (zero overhead otherwise!)
+    if plan["after_resume"] or plan["after_scripts"]:
+        lines.append(
+            f'rex_argv=({shlex.quote(cli_path)} run-after --agent {shlex.quote(agent)} --shell {shlex.quote(shell_name)} -- "${{rex_argv[@]}}")'
+        )
+
+    lines.append("unset REX_RESUME_PHASE")
+    sys.stdout.write("\n".join(lines) + "\n")
+
+
+def cmd_run_after(args: argparse.Namespace) -> None:
+    """Run the resumed agent with full TTY inheritance, then trigger after_resume hooks on exit."""
+    cmd = list(args.command or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        die("run-after requires a command after --")
+
+    agent = (args.agent or "").strip().lower()
+    shell_bin = shutil.which(args.shell) or os.environ.get("SHELL") or "/bin/sh"
+
+    # Let the foreground child process handle Ctrl+C directly without killing this wrapper prematurely.
+    prev_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    exit_code = 0
+    try:
+        proc = subprocess.run(cmd)
+        exit_code = proc.returncode
+    except FileNotFoundError as e:
+        sys.stderr.write(f"[rex-resume] failed to execute {cmd[0]}: {e}\n")
+        exit_code = 127
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+
+    manifest = load_lifecycle_manifest()
+    plan = resolve_agent_plan(manifest, agent)
+
+    hook_env = os.environ.copy()
+    hook_env["REX_RESUME_AGENT"] = agent
+    hook_env["REX_RESUME_EXIT_CODE"] = str(exit_code)
+    hook_env["REX_RESUME_CWD"] = os.getcwd()
+    hook_env["REX_RESUME_PHASE"] = "after"
+
+    for step in plan["after_resume"]:
+        step_s = step.strip()
+        if not step_s:
+            continue
+        try:
+            subprocess.run([shell_bin, "-c", step_s], env=hook_env)
+        except Exception as e:
+            sys.stderr.write(f"[rex-resume] after_resume hook failed: {e}\n")
+
+    for script in plan["after_scripts"]:
+        try:
+            if script.endswith(".source.sh"):
+                subprocess.run([shell_bin, "-c", f"source {shlex.quote(script)}"], env=hook_env)
+            else:
+                subprocess.run([script], env=hook_env)
+        except Exception as e:
+            sys.stderr.write(f"[rex-resume] after script {shorten_home(script)} failed: {e}\n")
+
+    sys.exit(exit_code)
 
 
 def shell_rc_path(shell_name: str, explicit_file: str = "") -> str:
@@ -274,124 +530,81 @@ def shell_rc_path(shell_name: str, explicit_file: str = "") -> str:
     return os.path.expanduser("~/.zshrc")
 
 
-def build_shell_wait_block(shell_name: str, fallback_proxy: str = "") -> str:
-    agents_pat = "|".join(KNOWN_AGENTS)
-    proxy_literal = fallback_proxy.replace("'", "")
+def build_shell_hooks_block(shell_name: str) -> str:
     if shell_name == "bash":
-        fallback_line = (
-            f'    [ -z "$_rr_proxy" ] && _rr_proxy=\'{proxy_literal}\''
-            if proxy_literal
-            else '    [ -z "$_rr_proxy" ] && [ -x "$_rr_cli" ] && _rr_proxy="$("$_rr_cli" print-proxy 2>/dev/null || true)"'
-        )
         return "\n".join(
             [
                 SHELL_BLOCK_START,
-                "# Wait for local proxy & upstream HTTPS before Rex resumes AI coding agents after reboot.",
+                "# Composable before_resume / env / wrap / after_resume hooks for rex-agent-resume.",
                 "# Zero overhead on normal interactive shells (only triggers when Rex sets rex_argv).",
                 'if [ "${#rex_argv[@]}" -gt 0 ] 2>/dev/null; then',
                 '  _rr_bin=""',
                 '  for _rr_arg in "${rex_argv[@]}"; do',
                 '    case "$_rr_arg" in env|/usr/bin/env|*=*) continue ;; *) _rr_bin="${_rr_arg##*/}"; break ;; esac',
                 "  done",
-                f'  case "$_rr_bin" in {agents_pat})',
-                '    _rr_cli="$(command -v rex-resume 2>/dev/null || printf "%s" "$HOME/.local/bin/rex-resume")"',
-                '    _rr_proxy=""',
+                '  _rr_cli="$(command -v rex-resume 2>/dev/null || printf "%s" "$HOME/.local/bin/rex-resume")"',
+                '  if [ -n "$_rr_bin" ] && [ -x "$_rr_cli" ]; then',
+                '    _rr_keys=""',
                 '    for _rr_v in "${rex_vars[@]}" "${rex_argv[@]}"; do',
-                '      case "$_rr_v" in https_proxy=*|HTTPS_PROXY=*|http_proxy=*|HTTP_PROXY=*) _rr_proxy="${_rr_v#*=}"; break ;; esac',
+                '      case "$_rr_v" in *=*) _rr_keys="${_rr_keys:+${_rr_keys},}${_rr_v%%=*}" ;; esac',
                 "    done",
-                '    [ -z "$_rr_proxy" ] && _rr_proxy="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}"',
-                fallback_line,
-                '    if [ -x "$_rr_cli" ]; then',
-                '      if [ -n "$_rr_proxy" ]; then',
-                '        "$_rr_cli" wait-ready --agent "$_rr_bin" --stagger --proxy "$_rr_proxy"',
-                "      else",
-                '        "$_rr_cli" wait-ready --agent "$_rr_bin" --stagger',
-                "      fi",
-                "    fi",
-                '    if [ -n "$_rr_proxy" ] && [ -z "${https_proxy:-}${HTTPS_PROXY:-}" ] && [[ "${rex_vars[*]} ${rex_argv[*]}" != *https_proxy=* ]]; then',
-                '      export https_proxy="$_rr_proxy" http_proxy="$_rr_proxy"',
-                '      _rr_hp="${_rr_proxy#http://}"; _rr_hp="${_rr_hp#https://}"',
-                '      [ "$_rr_hp" != "$_rr_proxy" ] && export all_proxy="socks5://$_rr_hp"',
-                "    fi",
-                "    ;;",
-                "  esac",
-                "  unset _rr_bin _rr_arg _rr_v _rr_proxy _rr_cli _rr_hp",
+                '    _rr_plan="$("$_rr_cli" shell-init --shell bash --agent "$_rr_bin" --existing-keys "$_rr_keys" 2>/dev/null || true)"',
+                '    [ -n "$_rr_plan" ] && eval "$_rr_plan"',
+                "  fi",
+                "  unset _rr_bin _rr_arg _rr_cli _rr_keys _rr_v _rr_plan",
                 "fi",
                 SHELL_BLOCK_END,
             ]
         )
 
-    fallback_line = (
-        f'        [[ -z "$p" ]] && p=\'{proxy_literal}\''
-        if proxy_literal
-        else '        [[ -z "$p" && -x "$rr" ]] && p="$("$rr" print-proxy 2>/dev/null)"'
-    )
     return "\n".join(
         [
             SHELL_BLOCK_START,
-            "# Wait for local proxy & upstream HTTPS before Rex resumes AI coding agents after reboot.",
+            "# Composable before_resume / env / wrap / after_resume hooks for rex-agent-resume.",
             "# Zero overhead on normal interactive shells (only triggers when Rex sets rex_argv).",
             "if (( ${#rex_argv[@]} > 0 )); then",
-            "  () {",
-            '    builtin local arg bin="" v p="" rr="" hp=""',
-            '    for arg in "${rex_argv[@]}"; do',
-            '      case "$arg" in',
-            "        env|/usr/bin/env|*=*) continue ;;",
-            '        *) bin="${arg:t}"; break ;;',
-            "      esac",
+            '  _rr_bin=""',
+            '  for _rr_arg in "${rex_argv[@]}"; do',
+            '    case "$_rr_arg" in env|/usr/bin/env|*=*) continue ;; *) _rr_bin="${_rr_arg:t}"; break ;; esac',
+            "  done",
+            '  _rr_cli="$(command -v rex-resume 2>/dev/null || print -r -- "$HOME/.local/bin/rex-resume")"',
+            '  if [[ -n "$_rr_bin" && -x "$_rr_cli" ]]; then',
+            '    _rr_keys=""',
+            '    for _rr_v in "${rex_vars[@]-}" "${rex_argv[@]}"; do',
+            '      case "$_rr_v" in *=*) _rr_keys="${_rr_keys:+${_rr_keys},}${_rr_v%%=*}" ;; esac',
             "    done",
-            '    case "$bin" in',
-            f"      {agents_pat})",
-            '        rr="$(command -v rex-resume 2>/dev/null || print -r -- "$HOME/.local/bin/rex-resume")"',
-            '        for v in "${rex_vars[@]-}" "${rex_argv[@]}"; do',
-            '          case "$v" in',
-            '            https_proxy=*|HTTPS_PROXY=*|http_proxy=*|HTTP_PROXY=*) p="${v#*=}"; break ;;',
-            "          esac",
-            "        done",
-            '        [[ -z "$p" ]] && p="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}"',
-            fallback_line,
-            '        if [[ -x "$rr" ]]; then',
-            '          if [[ -n "$p" ]]; then',
-            '            "$rr" wait-ready --agent "$bin" --stagger --proxy "$p"',
-            "          else",
-            '            "$rr" wait-ready --agent "$bin" --stagger',
-            "          fi",
-            "        fi",
-            '        if [[ -n "$p" && "${rex_vars[*]-} ${rex_argv[*]}" != *https_proxy=* && -z "${https_proxy-}${HTTPS_PROXY-}" ]]; then',
-            '          export https_proxy="$p" http_proxy="$p"',
-            '          hp="${p#http://}"; hp="${hp#https://}"',
-            '          [[ "$hp" != "$p" ]] && export all_proxy="socks5://$hp"',
-            "        fi",
-            "        ;;",
-            "    esac",
-            "  }",
+            '    _rr_plan="$("$_rr_cli" shell-init --shell zsh --agent "$_rr_bin" --existing-keys "$_rr_keys" 2>/dev/null)"',
+            '    [[ -n "$_rr_plan" ]] && eval "$_rr_plan"',
+            "  fi",
+            "  unset _rr_bin _rr_arg _rr_cli _rr_keys _rr_v _rr_plan",
             "fi",
             SHELL_BLOCK_END,
         ]
     )
 
 
-def strip_shell_wait_block(text: str) -> str:
-    pattern = re.compile(
-        r"\n?" + re.escape(SHELL_BLOCK_START) + r"[\s\S]*?" + re.escape(SHELL_BLOCK_END) + r"\n?",
-        re.M,
-    )
-    cleaned = pattern.sub("\n", text)
-    return re.sub(r"\n{3,}", "\n\n", cleaned).rstrip() + ("\n" if cleaned.strip() else "")
+def strip_shell_blocks(text: str) -> str:
+    out = text
+    for start, end in (
+        (SHELL_BLOCK_START, SHELL_BLOCK_END),
+        (LEGACY_SHELL_BLOCK_START, LEGACY_SHELL_BLOCK_END),
+    ):
+        pattern = re.compile(r"\n?" + re.escape(start) + r"[\s\S]*?" + re.escape(end) + r"\n?", re.M)
+        out = pattern.sub("\n", out)
+    return re.sub(r"\n{3,}", "\n\n", out).rstrip() + ("\n" if out.strip() else "")
 
 
-def cmd_install_shell_wait(args: argparse.Namespace) -> None:
+def cmd_install_hooks(args: argparse.Namespace) -> None:
     shell_name = args.shell or ("bash" if os.path.basename(os.environ.get("SHELL", "")) == "bash" else "zsh")
     rc_path = shell_rc_path(shell_name, args.rc_file or "")
-    fallback_proxy = (args.proxy or "").strip()
-    block = build_shell_wait_block(shell_name, fallback_proxy=fallback_proxy)
+    block = build_shell_hooks_block(shell_name)
 
     existing = ""
     if os.path.exists(rc_path):
         with open(rc_path, "r", encoding="utf-8", errors="ignore") as f:
             existing = f.read()
 
-    base = strip_shell_wait_block(existing) if SHELL_BLOCK_START in existing else existing
+    base = strip_shell_blocks(existing)
     if base and not base.endswith("\n"):
         base += "\n"
     sep = "\n" if base and not base.endswith("\n\n") else ""
@@ -411,10 +624,10 @@ def cmd_install_shell_wait(args: argparse.Namespace) -> None:
             os.unlink(tmp)
         raise
 
-    print(f"Installed boot-time proxy/network readiness guard in {shorten_home(rc_path)}")
+    print(f"Installed rex-agent-resume lifecycle hooks in {shorten_home(rc_path)}")
 
 
-def cmd_uninstall_shell_wait(args: argparse.Namespace) -> None:
+def cmd_uninstall_hooks(args: argparse.Namespace) -> None:
     shell_name = args.shell or ("bash" if os.path.basename(os.environ.get("SHELL", "")) == "bash" else "zsh")
     rc_path = shell_rc_path(shell_name, args.rc_file or "")
     if not os.path.exists(rc_path):
@@ -422,17 +635,66 @@ def cmd_uninstall_shell_wait(args: argparse.Namespace) -> None:
         return
     with open(rc_path, "r", encoding="utf-8", errors="ignore") as f:
         existing = f.read()
-    if SHELL_BLOCK_START not in existing:
-        print(f"Shell wait guard not present in {shorten_home(rc_path)}")
+    if SHELL_BLOCK_START not in existing and LEGACY_SHELL_BLOCK_START not in existing:
+        print(f"Lifecycle hooks not present in {shorten_home(rc_path)}")
         return
-    cleaned = strip_shell_wait_block(existing)
+    cleaned = strip_shell_blocks(existing)
     with open(rc_path, "w", encoding="utf-8") as f:
         f.write(cleaned)
-    print(f"Removed boot-time proxy/network readiness guard from {shorten_home(rc_path)}")
+    print(f"Removed rex-agent-resume lifecycle hooks from {shorten_home(rc_path)}")
+
+
+def cmd_hooks_inspect(args: argparse.Namespace) -> None:
+    manifest = load_lifecycle_manifest()
+    if args.agent:
+        plan = resolve_agent_plan(manifest, args.agent.lower())
+        if args.json:
+            print(json.dumps(plan, indent=2, ensure_ascii=False))
+            return
+        print(f"Lifecycle plan for {plan['agent']} ({'enabled' if plan['enabled'] else 'disabled'}):")
+        print(f"  env           : {plan['env'] or '(none)'}")
+        print(f"  before_resume : {plan['before_resume'] or '(none)'}")
+        if plan["before_scripts"]:
+            print(f"  before scripts: {[shorten_home(p) for p in plan['before_scripts']]}")
+        print(f"  wrap          : {plan['wrap'] or '(none)'}")
+        print(f"  after_resume  : {plan['after_resume'] or '(none)'}")
+        if plan["after_scripts"]:
+            print(f"  after scripts : {[shorten_home(p) for p in plan['after_scripts']]}")
+        return
+
+    global_before_scripts = list_dropin_scripts("before")
+    global_after_scripts = list_dropin_scripts("after")
+    summary = {
+        "manifest": shorten_home(lifecycle_manifest_path()),
+        "manifest_exists": os.path.isfile(lifecycle_manifest_path()),
+        "dropin_dir": shorten_home(hooks_dropin_root()),
+        "env": _as_env_dict(manifest.get("env")),
+        "before_resume": _as_str_list(manifest.get("before_resume")),
+        "before_scripts": [shorten_home(p) for p in global_before_scripts],
+        "wrap": _as_str_list(manifest.get("wrap")),
+        "after_resume": _as_str_list(manifest.get("after_resume")),
+        "after_scripts": [shorten_home(p) for p in global_after_scripts],
+        "per_agent": manifest.get("per_agent") or {},
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+    print(f"manifest       : {summary['manifest']} ({'loaded' if summary['manifest_exists'] else 'fallback'})")
+    print(f"drop-in dir    : {summary['dropin_dir']}/{{before,after}}/")
+    print(f"env            : {summary['env'] or '(none)'}")
+    print(f"before_resume  : {summary['before_resume'] or '(none)'}")
+    if summary["before_scripts"]:
+        print(f"before scripts : {summary['before_scripts']}")
+    print(f"wrap           : {summary['wrap'] or '(none)'}")
+    print(f"after_resume   : {summary['after_resume'] or '(none)'}")
+    if summary["after_scripts"]:
+        print(f"after scripts  : {summary['after_scripts']}")
+    if summary["per_agent"]:
+        print(f"per_agent      : {', '.join(sorted(summary['per_agent'].keys()))}")
 
 
 def cmd_print_proxy(_args: argparse.Namespace) -> None:
-    val = configured_proxy_from_lua()
+    val = configured_proxy_from_manifest_or_lua()
     if val:
         print(val)
 
@@ -577,7 +839,6 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         f"loaded via {shorten_home(cfg_file)}" if (os.path.isfile(lua_mod) and has_req) else "rex-agent-resume Lua module not set up (run ./install.sh)",
     )
 
-    # Check live resume trust rules via `rex config check`
     if rex_bin:
         p = subprocess.run([rex_bin, "config", "check", cfg_file], capture_output=True, text=True)
         if p.returncode == 0:
@@ -590,11 +851,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             err_line = (p.stderr or p.stdout).strip().splitlines()[0] if (p.stderr or p.stdout).strip() else "rex config check failed"
             record(False, "rules", err_line)
 
-    # Detected installed coding agents on PATH
     found_agents = [a for a in KNOWN_AGENTS if shutil.which(a)]
     record(True, "agents", ", ".join(found_agents) if found_agents else "none found on PATH yet")
 
-    # agy OSC 7577 hook check (warn/fail only if agy is installed or ~/.gemini/config exists)
     hooks_path = os.path.expanduser(DEFAULT_AGY_HOOKS)
     hook_bin_path = os.path.expanduser(DEFAULT_AGY_HOOK_BIN)
     agy_present = bool(shutil.which("agy") or os.path.isdir(os.path.dirname(hooks_path)))
@@ -612,30 +871,36 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             f"OSC 7577 hook active in {shorten_home(hooks_path)}" if (hook_wired and bin_ok) else "run: rex-resume install-hook agy",
         )
 
-    # Shell boot-time proxy/network readiness guard check
     shell_name = "bash" if os.path.basename(os.environ.get("SHELL", "")) == "bash" else "zsh"
     rc_path = shell_rc_path(shell_name)
-    has_wait_guard = False
+    has_hooks = False
+    has_legacy = False
     if os.path.isfile(rc_path):
         try:
             rc_txt = open(rc_path, "r", encoding="utf-8", errors="ignore").read()
-            has_wait_guard = SHELL_BLOCK_START in rc_txt and "wait-ready" in rc_txt
+            has_hooks = SHELL_BLOCK_START in rc_txt and "shell-init" in rc_txt
+            has_legacy = LEGACY_SHELL_BLOCK_START in rc_txt
         except Exception:
             pass
-    record(
-        True,
-        "shell-wait",
-        f"active in {shorten_home(rc_path)}" if has_wait_guard else "not installed (optional: rex-resume install-shell-wait)",
-    )
+    manifest = load_lifecycle_manifest()
+    before_n = len(_as_str_list(manifest.get("before_resume"))) + len(list_dropin_scripts("before"))
+    wrap_n = len(_as_str_list(manifest.get("wrap")))
+    after_n = len(_as_str_list(manifest.get("after_resume"))) + len(list_dropin_scripts("after"))
+    env_n = len(_as_env_dict(manifest.get("env")))
+    slot_summary = f"before={before_n} env={env_n} wrap={wrap_n} after={after_n}"
+    if has_hooks:
+        record(True, "hooks", f"active in {shorten_home(rc_path)} ({slot_summary})")
+    elif has_legacy:
+        record(True, "hooks", f"legacy guard in {shorten_home(rc_path)} (upgrade: rex-resume install-hooks)")
+    else:
+        record(True, "hooks", f"not installed (optional: rex-resume install-hooks; {slot_summary})")
 
-    # Proxy environment visibility & live HTTPS probe
-    lua_proxy = configured_proxy_from_lua(cfg_file)
     p_val = (
         os.environ.get("https_proxy")
         or os.environ.get("http_proxy")
         or os.environ.get("HTTPS_PROXY")
         or os.environ.get("HTTP_PROXY")
-        or lua_proxy
+        or configured_proxy_from_manifest_or_lua()
     )
     if p_val:
         probe_ok, probe_detail = probe_http_ready(AGENT_PROBE_URLS["agy"] if agy_present else DEFAULT_PROBE_URL, proxy=p_val, max_time=4.0)
@@ -645,7 +910,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             f"{p_val} reachable (HTTP {probe_detail})" if probe_ok else f"{p_val} probe failed ({probe_detail})",
         )
     else:
-        record(True, "proxy", "direct connection (no shell/config proxy set)")
+        record(True, "proxy", "direct connection (no proxy configured)")
 
     if args.json:
         print(json.dumps({"ok": failed == 0, "checks": checks}, ensure_ascii=False))
@@ -653,11 +918,11 @@ def cmd_doctor(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rex-resume", description="Diagnostics and hook manager for rex-agent-resume.")
+    p = argparse.ArgumentParser(prog="rex-resume", description="Diagnostics and lifecycle hook runner for rex-agent-resume.")
     p.add_argument("-v", "--version", action="version", version=f"rex-resume {VERSION}")
     sub = p.add_subparsers(dest="cmd")
 
-    p_doc = sub.add_parser("doctor", help="Verify Rex resume rules, installed agents, and OSC 7577 hooks")
+    p_doc = sub.add_parser("doctor", help="Verify Rex resume rules, lifecycle hooks, installed agents, and agy hook")
     p_doc.add_argument("--json", action="store_true", help="Output JSON")
     p_doc.set_defaults(func=cmd_doctor)
 
@@ -665,6 +930,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--check", action="store_true", help="Check whether a newer version is available without installing")
     p_up.add_argument("-f", "--force", action="store_true", help="Reinstall even if already on the latest version")
     p_up.set_defaults(func=cmd_update)
+
+    p_hk = sub.add_parser("hooks", help="Inspect configured before_resume / env / wrap / after_resume lifecycle slots")
+    p_hk.add_argument("--agent", default="", help="Show resolved lifecycle plan for a specific agent")
+    p_hk.add_argument("--json", action="store_true", help="Output JSON")
+    p_hk.set_defaults(func=cmd_hooks_inspect)
 
     p_ih = sub.add_parser("install-hook", help="Install OSC 7577 resume hook for an agent (currently: agy)")
     p_ih.add_argument("agent", choices=["agy"], help="Target agent")
@@ -677,26 +947,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_uh.add_argument("--hooks-file", default=DEFAULT_AGY_HOOKS, help=f"Hooks JSON file (default: {DEFAULT_AGY_HOOKS})")
     p_uh.set_defaults(func=cmd_uninstall_hook)
 
-    p_wr = sub.add_parser("wait-ready", help="Wait until proxy & upstream HTTPS respond before launching a resumed agent")
+    p_ihk = sub.add_parser(
+        "install-hooks",
+        aliases=["install-shell-wait"],
+        help="Install lightweight lifecycle hook dispatcher in ~/.zshrc or ~/.bashrc",
+    )
+    p_ihk.add_argument("--shell", choices=["zsh", "bash"], default="", help="Target shell (default: auto-detect)")
+    p_ihk.add_argument("--rc-file", default="", help="Explicit shell rc file path")
+    p_ihk.add_argument("--proxy", default="", help=argparse.SUPPRESS)  # legacy no-op flag compat
+    p_ihk.set_defaults(func=cmd_install_hooks)
+
+    p_uhk = sub.add_parser(
+        "uninstall-hooks",
+        aliases=["uninstall-shell-wait"],
+        help="Remove lifecycle hook dispatcher from shell rc",
+    )
+    p_uhk.add_argument("--shell", choices=["zsh", "bash"], default="", help="Target shell (default: auto-detect)")
+    p_uhk.add_argument("--rc-file", default="", help="Explicit shell rc file path")
+    p_uhk.set_defaults(func=cmd_uninstall_hooks)
+
+    p_si = sub.add_parser("shell-init", help="Emit shell statements for configured lifecycle slots (internal)")
+    p_si.add_argument("--shell", choices=["zsh", "bash"], default="zsh")
+    p_si.add_argument("--agent", required=True)
+    p_si.add_argument("--existing-keys", default="")
+    p_si.set_defaults(func=cmd_shell_init)
+
+    p_ra = sub.add_parser("run-after", help="Run a resumed agent and execute after_resume hooks on exit (internal)")
+    p_ra.add_argument("--agent", required=True)
+    p_ra.add_argument("--shell", default="zsh")
+    p_ra.add_argument("command", nargs=argparse.REMAINDER)
+    p_ra.set_defaults(func=cmd_run_after)
+
+    p_wr = sub.add_parser("wait-ready", help="Built-in preset: wait until proxy & upstream HTTPS respond before launching")
     p_wr.add_argument("--agent", default="", help="Agent name (used to choose the matching upstream probe URL)")
     p_wr.add_argument("--proxy", default="", help="Explicit proxy URL (defaults to env or Rex init.lua)")
     p_wr.add_argument("--url", default="", help="Custom HTTPS probe URL")
     p_wr.add_argument("--timeout", type=float, default=60.0, help="Maximum seconds to wait (default: 60)")
-    p_wr.add_argument("--stagger", action="store_true", help="Stagger launch slightly after cold-boot wait to avoid thundering herd")
+    p_wr.add_argument("--stagger", action="store_true", help="Stagger launch slightly after cold-boot wait")
     p_wr.set_defaults(func=cmd_wait_ready)
 
-    p_isw = sub.add_parser("install-shell-wait", help="Install boot-time proxy/network readiness guard in ~/.zshrc or ~/.bashrc")
-    p_isw.add_argument("--shell", choices=["zsh", "bash"], default="", help="Target shell (default: auto-detect)")
-    p_isw.add_argument("--rc-file", default="", help="Explicit shell rc file path")
-    p_isw.add_argument("--proxy", default="", help="Fallback proxy URL (defaults to proxy configured in Rex init.lua)")
-    p_isw.set_defaults(func=cmd_install_shell_wait)
-
-    p_usw = sub.add_parser("uninstall-shell-wait", help="Remove boot-time proxy/network readiness guard from shell rc")
-    p_usw.add_argument("--shell", choices=["zsh", "bash"], default="", help="Target shell (default: auto-detect)")
-    p_usw.add_argument("--rc-file", default="", help="Explicit shell rc file path")
-    p_usw.set_defaults(func=cmd_uninstall_shell_wait)
-
-    p_pp = sub.add_parser("print-proxy", help="Print the proxy URL configured in Rex init.lua (if any)")
+    p_pp = sub.add_parser("print-proxy", help="Print the configured proxy URL (if any)")
     p_pp.set_defaults(func=cmd_print_proxy)
 
     return p

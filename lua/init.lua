@@ -1,22 +1,26 @@
--- rex-agent-resume: Restore AI coding agent sessions exactly as you left them across Rex restarts.
---
--- Supports 9 coding agents out of the box:
---   - Full multi-restart & permission-tiered rules: agy, codex, pi
---   - Proxy & custom env preservation for Rex built-ins: claude, gemini, opencode, copilot, crush, vibe
+-- rex-agent-resume: Restore AI coding agent sessions in Rex exactly as you left them,
+-- with composable before_resume / env / wrap / after_resume lifecycle slots.
 --
 -- Default zero-config usage in ~/.config/rex/init.lua:
 --
 --   require("rex-agent-resume").setup{}
 --
--- Optional configuration:
+-- Lifecycle slots & recipes (all optional):
 --
 --   require("rex-agent-resume").setup{
 --     agents = { "agy", "codex", "pi", "claude", "gemini", "opencode", "copilot", "crush", "vibe" },
---     preserve_permissions = true, -- Restore --yolo / --full-auto / --dangerously-skip-permissions / --approve as-is
---     keep_proxy_env = true,       -- Keep http_proxy / https_proxy / all_proxy / no_proxy on resumed agents
---     proxy = "auto",              -- "auto" (read env) | "http://127.0.0.1:7890" | { http=..., https=..., all=..., no_proxy=... } | false
---     codex_inherit_env = true,    -- Pass `-c shell_environment_policy.inherit=all` when resuming codex in yolo mode
---     extra_env = {},              -- Additional env var names to keep, e.g. { "ANTHROPIC_BASE_URL" }
+--     preserve_permissions = true,      -- Restore --yolo / --full-auto / --dangerously-skip-permissions / --approve as-is
+--     keep_proxy_env = true,            -- Preserve proxy env vars captured by Rex
+--     proxy = "auto",                   -- Shorthand: "auto" | "http://127.0.0.1:7890" | { http=..., https=..., all=..., no_proxy=... } | false
+--     env = {},                         -- Static env vars injected on resume, e.g. { ANTHROPIC_BASE_URL = "https://..." }
+--     extra_env = {},                   -- Additional env var names to keep from the original pane
+--     before_resume = nil,              -- Pre-resume slot: list of presets ("proxy_wait", "direnv") or shell commands
+--     wrap = {},                        -- Wrapper argv prepended to resumed agent, e.g. { "caffeinate", "-i" }
+--     after_resume = {},                -- Post-exit slot: shell commands run after agent exits (zero overhead when empty)
+--     per_agent = {},                   -- Per-agent overrides/additions: { agy = { before_resume = {...}, wrap = {...} } }
+--     proxy_wait_timeout = 60,          -- Optional timeout (seconds) for the built-in "proxy_wait" preset
+--     proxy_wait_url = nil,             -- Optional probe URL string or { agy = "https://...", ... }
+--     codex_inherit_env = true,         -- Pass `-c shell_environment_policy.inherit=all` when resuming codex in yolo mode
 --   }
 
 local M = {}
@@ -46,8 +50,15 @@ local defaults = {
   preserve_permissions = true,
   keep_proxy_env = true,
   proxy = "auto",
-  codex_inherit_env = true,
+  env = {},
   extra_env = {},
+  before_resume = nil,
+  wrap = {},
+  after_resume = {},
+  per_agent = {},
+  proxy_wait_timeout = 60,
+  proxy_wait_url = nil,
+  codex_inherit_env = true,
 }
 
 local function to_set(list)
@@ -58,16 +69,44 @@ local function to_set(list)
   return s
 end
 
-local function resolve_detected_proxy_args(proxy_opt)
-  if not proxy_opt then return nil end
+local function normalize_str_list(val)
+  local out = {}
+  if type(val) == "string" then
+    if val ~= "" then table.insert(out, val) end
+  elseif type(val) == "table" then
+    for _, v in ipairs(val) do
+      if type(v) == "string" and v ~= "" then
+        table.insert(out, v)
+      end
+    end
+  end
+  return out
+end
+
+local function normalize_env_map(val)
+  local out = {}
+  if type(val) == "table" then
+    for k, v in pairs(val) do
+      if type(k) == "string" and k ~= "" and v ~= nil and tostring(v) ~= "" then
+        out[k] = tostring(v)
+      end
+    end
+  end
+  return out
+end
+
+local function resolve_proxy_env_map(proxy_opt)
+  if not proxy_opt then return {}, false end
 
   local https_p, http_p, all_p, no_p
+  local explicit = false
   if proxy_opt == "auto" then
     https_p = os.getenv("https_proxy") or os.getenv("HTTPS_PROXY")
     http_p = os.getenv("http_proxy") or os.getenv("HTTP_PROXY")
     all_p = os.getenv("all_proxy") or os.getenv("ALL_PROXY")
     no_p = os.getenv("no_proxy") or os.getenv("NO_PROXY")
   elseif type(proxy_opt) == "string" and proxy_opt ~= "" then
+    explicit = true
     https_p = proxy_opt
     http_p = proxy_opt
     local host_port = proxy_opt:match("^https?://(.+)$")
@@ -79,17 +118,29 @@ local function resolve_detected_proxy_args(proxy_opt)
     http_p = proxy_opt.http or proxy_opt.http_proxy
     all_p = proxy_opt.all or proxy_opt.all_proxy
     no_p = proxy_opt.no_proxy or proxy_opt.no
+    if (https_p and https_p ~= "") or (http_p and http_p ~= "") or (all_p and all_p ~= "") then
+      explicit = true
+    end
   end
 
-  local env_args = {}
-  if https_p and https_p ~= "" then table.insert(env_args, "https_proxy=" .. https_p) end
-  if http_p and http_p ~= "" then table.insert(env_args, "http_proxy=" .. http_p) end
-  if all_p and all_p ~= "" then table.insert(env_args, "all_proxy=" .. all_p) end
-  if no_p and no_p ~= "" then table.insert(env_args, "no_proxy=" .. no_p) end
+  local out = {}
+  if https_p and https_p ~= "" then out.https_proxy = https_p end
+  if http_p and http_p ~= "" then out.http_proxy = http_p end
+  if all_p and all_p ~= "" then out.all_proxy = all_p end
+  if no_p and no_p ~= "" then out.no_proxy = no_p end
+  return out, explicit
+end
 
-  if #env_args == 0 then return nil end
-  table.insert(env_args, 1, "/usr/bin/env")
-  return env_args
+local function env_map_to_prefix(env_map)
+  local keys = {}
+  for k, _ in pairs(env_map) do table.insert(keys, k) end
+  table.sort(keys)
+  if #keys == 0 then return nil end
+  local args = { "/usr/bin/env" }
+  for _, k in ipairs(keys) do
+    table.insert(args, k .. "=" .. env_map[k])
+  end
+  return args
 end
 
 local function wrap_env(env_prefix, cmd)
@@ -130,6 +181,41 @@ local function make_drop_flags(base_flags, refuse_keys, extra_drop)
     out[k] = "refuse"
   end
   return out
+end
+
+local function lifecycle_manifest_path()
+  local cfg_file = os.getenv("REX_CONFIG")
+  if cfg_file and cfg_file ~= "" then
+    local dir = cfg_file:match("^(.*)/[^/]+$")
+    if dir and dir ~= "" then
+      return dir .. "/rex-agent-resume/lifecycle.json"
+    end
+  end
+  local xdg = os.getenv("XDG_CONFIG_HOME")
+  local base = (xdg and xdg ~= "") and xdg or ((os.getenv("HOME") or "") .. "/.config")
+  return base .. "/rex/rex-agent-resume/lifecycle.json"
+end
+
+local function write_lifecycle_manifest(manifest)
+  if type(io) ~= "table" or type(io.open) ~= "function" then return end
+  if type(rex) ~= "table" or type(rex.json) ~= "table" or type(rex.json.encode) ~= "function" then return end
+
+  local ok_enc, encoded = pcall(rex.json.encode, manifest)
+  if not ok_enc or type(encoded) ~= "string" or encoded == "" then return end
+
+  local path = lifecycle_manifest_path()
+  local rf = io.open(path, "r")
+  if rf then
+    local existing = rf:read("*a")
+    rf:close()
+    if existing == encoded then return end
+  end
+
+  local wf = io.open(path, "w")
+  if wf then
+    wf:write(encoded)
+    wf:close()
+  end
 end
 
 local function setup_agy(make_env, preserve_permissions)
@@ -402,20 +488,57 @@ end
 function M.setup(opts)
   local cfg = {}
   for k, v in pairs(defaults) do cfg[k] = v end
+  local explicit_before = false
   if type(opts) == "table" then
+    if opts.before_resume ~= nil then explicit_before = true end
     for k, v in pairs(opts) do cfg[k] = v end
   end
 
   local enabled = to_set(cfg.agents)
-  local keep_env_keys = {}
-  if cfg.keep_proxy_env then
-    for _, k in ipairs(PROXY_ENV_KEYS) do table.insert(keep_env_keys, k) end
-  end
-  if type(cfg.extra_env) == "table" then
-    for _, k in ipairs(cfg.extra_env) do
-      if type(k) == "string" and k ~= "" then table.insert(keep_env_keys, k) end
+  local proxy_env, proxy_explicit = resolve_proxy_env_map(cfg.proxy)
+  local merged_env = {}
+  for k, v in pairs(proxy_env) do merged_env[k] = v end
+  for k, v in pairs(normalize_env_map(cfg.env)) do merged_env[k] = v end
+
+  -- Resolve per-agent slot overrides/additions
+  local per_agent_manifest = {}
+  local per_agent_env_keys = {}
+  if type(cfg.per_agent) == "table" then
+    for agent, acfg in pairs(cfg.per_agent) do
+      if type(agent) == "string" and agent ~= "" and type(acfg) == "table" then
+        local aenv = normalize_env_map(acfg.env)
+        for k, _ in pairs(aenv) do per_agent_env_keys[k] = true end
+        local entry = {
+          env = aenv,
+          before_resume = normalize_str_list(acfg.before_resume),
+          wrap = normalize_str_list(acfg.wrap),
+          after_resume = normalize_str_list(acfg.after_resume),
+        }
+        if acfg.before_resume == false then entry.disable_global_before = true end
+        if acfg.after_resume == false then entry.disable_global_after = true end
+        if acfg.wrap == false then entry.disable_global_wrap = true end
+        per_agent_manifest[agent] = entry
+      end
     end
   end
+
+  -- Collect all env var names Rex should preserve on resume
+  local keep_env_set = {}
+  local keep_env_keys = {}
+  local function add_keep_key(k)
+    if type(k) == "string" and k ~= "" and not keep_env_set[k] then
+      keep_env_set[k] = true
+      table.insert(keep_env_keys, k)
+    end
+  end
+  if cfg.keep_proxy_env then
+    for _, k in ipairs(PROXY_ENV_KEYS) do add_keep_key(k) end
+  end
+  if type(cfg.extra_env) == "table" then
+    for _, k in ipairs(cfg.extra_env) do add_keep_key(k) end
+  end
+  for k, _ in pairs(merged_env) do add_keep_key(k) end
+  for k, _ in pairs(per_agent_env_keys) do add_keep_key(k) end
 
   local function make_env(extra)
     local env = {}
@@ -426,9 +549,45 @@ function M.setup(opts)
     return env
   end
 
-  local env_prefix = resolve_detected_proxy_args(cfg.proxy)
+  -- Resolve global lifecycle slots
+  local before_list
+  if explicit_before then
+    before_list = (cfg.before_resume == false) and {} or normalize_str_list(cfg.before_resume)
+  elseif proxy_explicit then
+    -- Backward-compatible default: explicit proxy enables the built-in proxy_wait preset.
+    before_list = { "proxy_wait" }
+  else
+    before_list = {}
+  end
 
-  -- Built-in Rex agents: append proxy & custom env keys
+  local wrap_list = (cfg.wrap == false) and {} or normalize_str_list(cfg.wrap)
+  local after_list = (cfg.after_resume == false) and {} or normalize_str_list(cfg.after_resume)
+
+  local enabled_list = {}
+  if type(cfg.agents) == "table" then
+    for _, a in ipairs(cfg.agents) do
+      if type(a) == "string" and a ~= "" then table.insert(enabled_list, a) end
+    end
+  end
+
+  local manifest = {
+    version = 1,
+    agents = enabled_list,
+    env = merged_env,
+    before_resume = before_list,
+    wrap = wrap_list,
+    after_resume = after_list,
+    per_agent = per_agent_manifest,
+    proxy_wait_timeout = tonumber(cfg.proxy_wait_timeout) or 60,
+  }
+  if type(cfg.proxy_wait_url) == "string" and cfg.proxy_wait_url ~= "" then
+    manifest.proxy_wait_url = cfg.proxy_wait_url
+  elseif type(cfg.proxy_wait_url) == "table" then
+    manifest.proxy_wait_urls = normalize_env_map(cfg.proxy_wait_url)
+  end
+  pcall(write_lifecycle_manifest, manifest)
+
+  -- Built-in Rex agents: append kept env keys
   for agent, _ in pairs(BUILTIN_AGENTS) do
     if enabled[agent] then
       for _, k in ipairs(keep_env_keys) do
@@ -437,6 +596,7 @@ function M.setup(opts)
     end
   end
 
+  local env_prefix = env_map_to_prefix(merged_env)
   if enabled.agy then
     setup_agy(make_env, cfg.preserve_permissions)
   end
