@@ -22,6 +22,7 @@ Rex 自带 Program Resume 协议（`resume.trust` + `OSC 7577`），但并行跑
 - **权限原样恢复、绝不误提权** — 普通启动的 Agent 重启后仍是普通模式；带 `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `--full-auto` / `--dangerously-skip-permissions` / `--approve` 启动的，重启后原样带着权限、模型和配置参数回来。
 - **连续重启 N 次不断链、自动过滤子代理** — 同时覆盖首次启动态与已恢复态（`codex resume --last` / `pi --continue` / `agy --resume <uuid>`）+ `detect = true`；`agy` 的 OSC 7577 Hook 内置四层子代理/Swarm 过滤，重启后永远精准回到你的主对话。
 - **可组合生命周期插槽（`before_resume` / `env` / `wrap` / `after_resume`）** — 不把特定环境（比如代理）写死在核心里，而是把「恢复前、环境变量、命令包装、退出后」全部开放成通用插槽：用户按需填自己的命令或脚本即可（等代理、等 Ollama/Docker、加载 `direnv` / `.venv` / `fnm`、`caffeinate` 防休眠、退出发通知等）。普通终端零开销，未配置 `after_resume` 时保持原生直连 `exec` 不多留任何包装进程。
+- **全面兼容 Rex 1.0 / 1.1+** — 在 Rex 1.0.x 上开箱即用，检测到 Rex 1.1+ 时自动启用 `rex.fs`、`rex.json.array` 与 `rex.log`，并与 Rex 1.1+ 原生 `rex skill setup --agent agy`、恢复即带主题色及 Claude Code 长命令 `/restart` 恢复无缝配合。
 
 ## 一键安装
 

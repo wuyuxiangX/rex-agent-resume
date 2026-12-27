@@ -196,14 +196,54 @@ local function lifecycle_manifest_path()
   return base .. "/rex/rex-agent-resume/lifecycle.json"
 end
 
+local function json_array(t)
+  if type(t) ~= "table" then t = {} end
+  local ok_fn, fn = pcall(function() return rex and rex.json and rex.json.array end)
+  if ok_fn and type(fn) == "function" then
+    local ok, arr = pcall(fn, t)
+    if ok and arr ~= nil then return arr end
+  end
+  return t
+end
+
+local function server_log(level, msg)
+  local ok_fn, fn = pcall(function() return rex and rex.log end)
+  if ok_fn and type(fn) == "function" then
+    pcall(fn, level or "info", "[rex-agent-resume] " .. tostring(msg))
+  end
+end
+
 local function write_lifecycle_manifest(manifest)
-  if type(io) ~= "table" or type(io.open) ~= "function" then return end
   if type(rex) ~= "table" or type(rex.json) ~= "table" or type(rex.json.encode) ~= "function" then return end
 
   local ok_enc, encoded = pcall(rex.json.encode, manifest)
-  if not ok_enc or type(encoded) ~= "string" or encoded == "" then return end
+  if not ok_enc or type(encoded) ~= "string" or encoded == "" then
+    server_log("warn", "failed to encode lifecycle manifest")
+    return
+  end
 
   local path = lifecycle_manifest_path()
+  local parent = path:match("^(.*)/[^/]+$")
+
+  -- Rex 1.1.0+ native rex.fs fast path (auto-creates parent directory safely)
+  local ok_fs, fs = pcall(function() return rex.fs end)
+  if ok_fs and type(fs) == "table" then
+    local read_fn = (type(fs.read) == "function" and fs.read) or (type(fs.read_file) == "function" and fs.read_file)
+    local write_fn = (type(fs.write) == "function" and fs.write) or (type(fs.write_file) == "function" and fs.write_file)
+    if read_fn and write_fn then
+      if parent and parent ~= "" and type(fs.mkdir) == "function" then
+        pcall(fs.mkdir, parent, { parents = true })
+        pcall(fs.mkdir, parent)
+      end
+      local ok_r, existing = pcall(read_fn, path)
+      if ok_r and existing == encoded then return end
+      local ok_w, wres = pcall(write_fn, path, encoded)
+      if ok_w and wres ~= false and wres ~= nil then return end
+    end
+  end
+
+  -- Rex 1.0.x fallback via standard io.open
+  if type(io) ~= "table" or type(io.open) ~= "function" then return end
   local rf = io.open(path, "r")
   if rf then
     local existing = rf:read("*a")
@@ -211,10 +251,12 @@ local function write_lifecycle_manifest(manifest)
     if existing == encoded then return end
   end
 
-  local wf = io.open(path, "w")
+  local wf, werr = io.open(path, "w")
   if wf then
     wf:write(encoded)
     wf:close()
+  else
+    server_log("warn", "could not write lifecycle manifest " .. tostring(path) .. ": " .. tostring(werr))
   end
 end
 
@@ -510,9 +552,9 @@ function M.setup(opts)
         for k, _ in pairs(aenv) do per_agent_env_keys[k] = true end
         local entry = {
           env = aenv,
-          before_resume = normalize_str_list(acfg.before_resume),
-          wrap = normalize_str_list(acfg.wrap),
-          after_resume = normalize_str_list(acfg.after_resume),
+          before_resume = json_array(normalize_str_list(acfg.before_resume)),
+          wrap = json_array(normalize_str_list(acfg.wrap)),
+          after_resume = json_array(normalize_str_list(acfg.after_resume)),
         }
         if acfg.before_resume == false then entry.disable_global_before = true end
         if acfg.after_resume == false then entry.disable_global_after = true end
@@ -572,11 +614,11 @@ function M.setup(opts)
 
   local manifest = {
     version = 1,
-    agents = enabled_list,
+    agents = json_array(enabled_list),
     env = merged_env,
-    before_resume = before_list,
-    wrap = wrap_list,
-    after_resume = after_list,
+    before_resume = json_array(before_list),
+    wrap = json_array(wrap_list),
+    after_resume = json_array(after_list),
     per_agent = per_agent_manifest,
     proxy_wait_timeout = tonumber(cfg.proxy_wait_timeout) or 60,
   }

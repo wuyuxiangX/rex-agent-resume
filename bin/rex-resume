@@ -18,7 +18,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DEFAULT_REPO = "wuyuxiangX/rex-agent-resume"
 HOOK_KEY = "rex-program-resume"
 LEGACY_SHELL_BLOCK_START = "# >>> rex-resume-proxy-wait >>>"
@@ -817,10 +817,17 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     record(bool(cli), "path", f"rex-resume is {cli}" if cli else "rex-resume is not on PATH (add ~/.local/bin)")
 
     rex_bin = find_rex_bin()
+    rex_ver_tuple: Tuple[int, ...] = (0,)
     if rex_bin:
         try:
             rv = subprocess.check_output([rex_bin, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0]
-            record(True, "rex", rv)
+            vm = re.search(r"(\d+\.\d+(?:\.\d+)?)", rv)
+            if vm:
+                rex_ver_tuple = parse_version_tuple(vm.group(1))
+            if rex_ver_tuple >= (1, 1, 0):
+                record(True, "rex", f"{rv} · Rex 1.1+ enhancements active (rex.fs, json.array, theme colors)")
+            else:
+                record(True, "rex", f"{rv} · Rex 1.0 compat mode (1.1+ features auto-enabled on upgrade)")
         except Exception:
             record(False, "rex", f"{rex_bin} failed to run")
     else:
@@ -870,6 +877,15 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             "agy-hook",
             f"OSC 7577 hook active in {shorten_home(hooks_path)}" if (hook_wired and bin_ok) else "run: rex-resume install-hook agy",
         )
+        if rex_bin and rex_ver_tuple >= (1, 1, 0):
+            sp = subprocess.run([rex_bin, "skill", "status", "--agent", "agy"], capture_output=True, text=True)
+            out_s = (sp.stdout or sp.stderr or "").strip().lower()
+            if sp.returncode == 0 and ("installed" in out_s or "active" in out_s or "ok" in out_s):
+                record(True, "agy-skill", "native Rex agy skill active (rex skill status --agent agy)")
+            else:
+                record(True, "agy-skill", "optional: run `rex skill setup --agent agy` for native Rex 1.1+ session integration")
+        elif rex_bin:
+            record(True, "agy-skill", "Rex 1.1+ adds native `rex skill setup --agent agy` (optional)")
 
     shell_name = "bash" if os.path.basename(os.environ.get("SHELL", "")) == "bash" else "zsh"
     rc_path = shell_rc_path(shell_name)

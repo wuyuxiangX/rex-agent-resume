@@ -22,6 +22,7 @@ Rex ships with a built-in Program Resume protocol (`resume.trust` + `OSC 7577`),
 - **Exact permission tiering (never silently escalates)** — A plain `codex` or `pi` resumes normally; a session launched with `--yolo`, `--dangerously-bypass-approvals-and-sandbox`, `--full-auto`, `--dangerously-skip-permissions`, or `--approve` resumes with the exact same permission tier and model flags.
 - **Survives back-to-back restarts & skips subagents** — Matches both fresh launches and already-resumed states (`codex resume --last`, `pi --continue`, `agy --resume <uuid>`) with `detect = true`. The `agy` OSC 7577 hook automatically ignores background subagents / swarm workers so tabs always restore your root conversation.
 - **Composable Lifecycle Slots (`before_resume` / `env` / `wrap` / `after_resume`)** — Instead of hardcoding one environment (like a proxy), plug in whatever your workflow needs before, around, or after resuming an agent: wait for a proxy or local Ollama server, activate `direnv` / `.venv` / `fnm`, wrap with `caffeinate -i`, inject API base URLs, or run cleanup/notifications on exit. Zero overhead on normal shells, and zero wrapper process when `after_resume` is empty.
+- **Rex 1.0 & 1.1+ ready** — Works out of the box on Rex 1.0.x and automatically adopts Rex 1.1+ `rex.fs`, `rex.json.array`, and `rex.log` when available; pairs cleanly with Rex 1.1+'s native `rex skill setup --agent agy`, instant resumed terminal theme colors, and long-command Claude Code `/restart` resume.
 
 ## Install
 
